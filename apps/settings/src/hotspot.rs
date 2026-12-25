@@ -805,7 +805,7 @@ impl Link {
             }
             None => {
                 let conn_path: OwnedObjectPath = self
-                    .call(ROOT, MANAGER, "AddConnection", &(settings,))
+                    .call(SETTINGS_ROOT, SETTINGS_IFACE, "AddConnection", &(settings,))
                     .await
                     .map_err(zerr)?;
                 let conn_path = conn_path.to_string();
