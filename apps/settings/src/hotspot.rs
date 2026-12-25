@@ -542,6 +542,21 @@ impl Link {
                     .map_err(zerr)?;
             }
         }
+        // Wait for the Wi-Fi device to leave UNAVAILABLE (20) after enabling radio.
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < ready_deadline {
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            if self
+                .device_state(&wifi_device)
+                .await
+                .is_some_and(|s| s >= STATE_DISCONNECTED)
+            {
+                break;
+            }
+            async_io::Timer::after(SETTLE).await;
+        }
 
         let mut config = self.current_config().await;
         if !valid_ssid(&config.ssid) {
