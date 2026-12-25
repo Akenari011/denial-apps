@@ -1978,6 +1978,60 @@ pub static CHINESE: &[(&str, &str)] = &[
     ("A hotspot name needs 1 to 32 characters", "热点名称需要 1 到 32 个字符"),
     ("A hotspot password needs 8 to 63 characters", "热点密码需要 8 到 63 个字符"),
     ("6 GHz networks need WPA3 security", "6 GHz 网络需要 WPA3 加密"),
+    ("Wi-Fi standard", "Wi-Fi 标准"),
+    ("Wi-Fi 5", "Wi-Fi 5"),
+    ("Wi-Fi 6", "Wi-Fi 6"),
+    ("Wi-Fi 7", "Wi-Fi 7"),
+    (
+        "6 GHz requires a region that allows it (e.g. JP / US)",
+        "6 GHz 需先将国家或地区切至支持 6 GHz 的地区（如日本 / 美国）",
+    ),
+    (
+        "The hotspot helper could not start the hotspot",
+        "热点助手无法启动热点",
+    ),
+    (
+        "The hotspot helper could not stop the hotspot",
+        "热点助手无法关闭热点",
+    ),
+    ("The hotspot helper is not available", "热点助手不可用"),
+    ("The hotspot helper did not answer", "热点助手没有响应"),
+    (
+        "A hotspot name cannot contain quotes or backslashes",
+        "热点名称不能包含引号或反斜杠",
+    ),
+    (
+        "A hotspot password cannot contain a vertical bar (|)",
+        "热点密码不能包含竖线 (|)",
+    ),
+    // Reverse wireless charging.
+    ("Reverse wireless charging", "反向无线充电"),
+    ("Waiting for device…", "等待放置设备…"),
+    ("Charging another device", "正在为其他设备充电"),
+    ("Battery below 20%", "电量低于 20%"),
+    ("Battery too warm", "电池温度过高"),
+    ("Battery temperature unavailable", "无法读取电池温度"),
+    ("Battery level unavailable", "无法读取电池电量"),
+    ("Charger connected", "已连接有线充电器"),
+    ("Foreign object detected", "检测到异物"),
+    ("Stopped by the other device", "已被另一台设备停止"),
+    ("No device found", "未找到设备"),
+    ("Charging timed out", "充电超时"),
+    ("Device removed", "设备已移开"),
+    ("Protection error", "保护错误"),
+    ("Hardware error", "硬件错误"),
+    (
+        "Not allowed to change reverse wireless charging",
+        "没有更改反向无线充电的权限",
+    ),
+    (
+        "Could not change reverse wireless charging",
+        "无法更改反向无线充电",
+    ),
+    (
+        "Reverse wireless charging is not available",
+        "反向无线充电不可用",
+    ),
 ];
 
 #[cfg(test)]

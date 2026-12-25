@@ -74,6 +74,7 @@ use crate::denial;
 use crate::fingerprint;
 use crate::location;
 use crate::mobile;
+use crate::revchg;
 use crate::values::Values;
 use crate::wallpaper;
 use crate::wifi;
@@ -671,6 +672,11 @@ struct Power {
     changing_limits: HashSet<zbus::zvariant::OwnedObjectPath>,
     /// Whether UPower has been read, or found missing, once.
     read: bool,
+    /// Reverse wireless charging, read while the Battery page shows.
+    revchg: revchg::State,
+    revchg_read: bool,
+    /// A reverse wireless charging change is on its way to the driver.
+    revchg_busy: bool,
 }
 
 /// The mobile network as Settings knows it.
@@ -833,6 +839,8 @@ pub struct Settings {
     push: Option<crate::push::Status>,
     /// The country the Wi-Fi rules follow; None while none is set.
     country: Option<&'static str>,
+    /// Countries was opened from the Hotspot page, so picking one goes back there.
+    countries_from_hotspot: bool,
     storage: Storage,
     installed: Installed,
     wallpapers: Wallpapers,
@@ -873,6 +881,8 @@ pub struct Settings {
     /// Reading the data link's traffic every two seconds, while Mobile
     /// network shows; its times move on meanwhile.
     reading_mobile: Option<Task<()>>,
+    /// Reading reverse wireless charging every second, while Battery shows.
+    reading_revchg: Option<Task<()>>,
     /// Unlocking the SIM, until dmail answers.
     _unlocking: Task<()>,
     _bluetooth: Task<()>,
@@ -1171,7 +1181,9 @@ impl Settings {
             reading_clock: None,
             reading_push: None,
             country: country::read(),
+            countries_from_hotspot: false,
             reading_mobile: None,
+            reading_revchg: None,
             _unlocking: Task::ready(()),
             bluetooth: Bluetooth::default(),
             android: android::Android::default(),
@@ -1390,6 +1402,9 @@ impl Settings {
         }
         self.dialog.dismiss_now();
         self.sliding = None;
+        if matches!(self.screen, Screen::Countries) {
+            self.countries_from_hotspot = false;
+        }
         let leaving = std::mem::replace(&mut self.screen, screen);
         if !back {
             self.scrolls.insert(self.screen.key(), ScrollHandle::new());
@@ -1428,6 +1443,7 @@ impl Settings {
         self.follow_clock(cx);
         self.follow_push(cx);
         self.follow_traffic(cx);
+        self.follow_revchg(cx);
         self.follow_android(cx);
         self.follow_app_info(cx);
         if self.screen.is_page("storage") {
@@ -1445,7 +1461,10 @@ impl Settings {
         {
             self.read_apps(cx);
         }
-        if self.screen.is_page("time") || self.screen == Screen::Countries {
+        if self.screen.is_page("time")
+            || self.screen.is_page("hotspot")
+            || self.screen == Screen::Countries
+        {
             self.country = country::read();
         }
         if self.screen.is_page("security") {
@@ -1615,6 +1634,15 @@ impl Settings {
         }
     }
 
+    /// The screen Back goes to from `screen`, knowing where Countries was
+    /// opened: the Hotspot page keeps it when it sent the user there.
+    fn parent_of(&self, screen: &Screen) -> Screen {
+        if matches!(screen, Screen::Countries) && self.countries_from_hotspot {
+            return catalog::page("hotspot").map_or(Screen::Home, Screen::Page);
+        }
+        Self::parent(screen)
+    }
+
     /// Denial's Back gesture, Escape and the top group's back button: undoes
     /// the innermost state. A dialog closes; then search ends and its field
     /// clears; then a screen goes back to the one it came from; at home, the
@@ -1632,7 +1660,7 @@ impl Settings {
         } else if self.screen == Screen::Home {
             window.remove_window();
         } else {
-            let parent = Self::parent(&self.screen);
+            let parent = self.parent_of(&self.screen);
             self.open_at(parent, true, window, cx);
         }
     }
@@ -2154,7 +2182,7 @@ impl Settings {
             match screen {
                 Screen::Home => return None,
                 Screen::Page(page) => return Some(page.id),
-                _ => screen = Self::parent(&screen),
+                _ => screen = self.parent_of(&screen),
             }
         }
     }

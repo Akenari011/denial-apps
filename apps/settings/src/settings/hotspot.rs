@@ -1,7 +1,7 @@
 //! The Hotspot page: the switch and live status, then SSID, security,
-//! password, band and hidden flag. What the user does goes to NetworkManager
-//! through `crate::hotspot::Link`; state and client count come back from
-//! `crate::hotspot::follow`.
+//! password, band, Wi-Fi standard, country and hidden flag. What the user does
+//! goes to `crate::hotspot::Link`, which drives NetworkManager or the hostapd
+//! helper; state and client count come back from `crate::hotspot::follow`.
 
 use std::future::Future;
 use std::rc::Rc;
@@ -13,8 +13,9 @@ use gpui::{
 };
 
 use super::parts::ROW_PAD;
-use super::{Dialog, Layer, Settings};
-use crate::hotspot::{self, Band, Phase, Security};
+use super::{Dialog, Layer, Screen, Settings};
+use crate::country;
+use crate::hotspot::{self, Band, Phase, Security, Standard};
 
 /// Hotspot as Settings knows it.
 #[derive(Default)]
@@ -35,6 +36,8 @@ enum ConfigRow {
     Security,
     Password,
     Band,
+    Standard,
+    Country,
     Hidden,
 }
 
@@ -149,16 +152,37 @@ impl Settings {
             );
         }
 
+        if state.config.band == Band::A6 && self.country == Some("CN") {
+            parts.push(
+                island(&self.look).child(
+                    self.row(
+                        "hotspot-region-warning",
+                        Some(Icon::Alert),
+                        "6 GHz requires a region that allows it (e.g. JP / US)",
+                        None,
+                        (true, true),
+                    )
+                    .text_color(solid(self.look.palette.error)),
+                ),
+            );
+        }
+
         let config = &state.config;
+        let has_country = country::available();
         let mut rows = vec![ConfigRow::Ssid, ConfigRow::Security];
         if config.security != Security::Open {
             rows.push(ConfigRow::Password);
         }
         rows.push(ConfigRow::Band);
+        rows.push(ConfigRow::Standard);
+        if has_country {
+            rows.push(ConfigRow::Country);
+        }
         rows.push(ConfigRow::Hidden);
 
         let editable = live && !hotspot.busy;
         let band = config.band;
+        let standard = config.standard;
         let security = config.security;
         let hidden = config.hidden;
         let password = if hotspot.reveal_password {
@@ -241,6 +265,39 @@ impl Settings {
                         this.set_hotspot_band(Band::from_index(option), cx)
                     }),
                 ),
+                ConfigRow::Standard => self.options_row(
+                    "hotspot-standard",
+                    "Wi-Fi standard",
+                    None,
+                    &Standard::LABELS,
+                    standard.index(),
+                    editable,
+                    ends,
+                    cx,
+                    Rc::new(|this, option, _, cx| {
+                        this.set_hotspot_standard(Standard::from_index(option), cx)
+                    }),
+                ),
+                ConfigRow::Country => {
+                    let shown: SharedString = match self.country {
+                        Some(code) => {
+                            let name = country::name(code);
+                            if name.is_empty() {
+                                code.into()
+                            } else {
+                                format!("{name} ({code})").into()
+                            }
+                        }
+                        None => tr("Not set").into(),
+                    };
+                    let row = self
+                        .row("hotspot-country", None, "Country or region", None, ends)
+                        .child(self.value(shown))
+                        .child(self.chevron());
+                    self.live(row, editable, cx, move |this, window, cx| {
+                        this.open_hotspot_country(window, cx);
+                    })
+                }
                 ConfigRow::Hidden => {
                     let row = self.row(
                         "hotspot-hidden",
@@ -286,10 +343,12 @@ impl Settings {
             return;
         };
         self.hotspot.error = None;
+        self.hotspot.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = link.set_enabled(on).await;
             let _ = this.update(cx, |view, cx| {
+                view.hotspot.busy = false;
                 if let Err(why) = result {
                     view.hotspot.error = Some(say(why).into());
                 }
@@ -350,6 +409,23 @@ impl Settings {
             move |link| async move { link.set_band(band).await },
             cx,
         );
+    }
+
+    fn set_hotspot_standard(&mut self, standard: Standard, cx: &mut Context<Self>) {
+        if self.hotspot.busy || standard == self.hotspot.state.config.standard {
+            return;
+        }
+        self.change_hotspot_config(
+            move |config| config.standard = standard,
+            move |link| async move { link.set_standard(standard).await },
+            cx,
+        );
+    }
+
+    fn open_hotspot_country(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.countries_from_hotspot = true;
+        self.country_field.update(cx, |input, cx| input.clear(cx));
+        self.open(Screen::Countries, window, cx);
     }
 
     fn set_hotspot_security(&mut self, security: Security, cx: &mut Context<Self>) {

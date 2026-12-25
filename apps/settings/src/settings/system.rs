@@ -385,6 +385,7 @@ impl Settings {
             "time.zone" if self.clock.is_some() => self.open(Screen::Zones, window, cx),
             "time.zone" => self.note(tr("The clock does not answer"), cx),
             "time.country" => {
+                self.countries_from_hotspot = false;
                 self.country_field.update(cx, |input, cx| input.clear(cx));
                 self.open(Screen::Countries, window, cx);
             }
@@ -587,7 +588,7 @@ impl Settings {
                     .row(code, None, country::name(code), None, ends)
                     .child(self.radio(picked));
                 self.live(row, layer.live() && !picked, cx, move |this, window, cx| {
-                    let back = Self::parent(&this.screen);
+                    let back = this.parent_of(&this.screen);
                     this.open_at(back, true, window, cx);
                     if weather {
                         this.set_weather_country(code, cx);

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use std::rc::Rc;
 
-use denial_look_gpui::{Icon, island};
+use denial_look_gpui::{Icon, island, say};
 use gpui::{Context, Div, ObjectFit, SharedString, Stateful, img, prelude::*, px};
 use serde_json::{Value, json};
 
@@ -18,6 +18,7 @@ use super::{Dialog, Layer, Screen, Settings};
 use crate::apps::App;
 use crate::battery::{self, Battery, Charge};
 use crate::denial;
+use crate::revchg;
 
 /// Bypass charging now, until the charger is pulled, in Denial's document.
 const BYPASS: &str = "charging.bypass";
@@ -67,6 +68,9 @@ impl Settings {
             (true, true),
         );
         let mut parts = vec![island(&self.look).child(level)];
+        if revchg::supported() {
+            parts.push(self.revchg_card(layer, cx));
+        }
 
         let mut details: Vec<(&str, String)> = Vec::new();
         if let Some(health) = battery.health {
@@ -96,6 +100,113 @@ impl Settings {
         }
         parts.extend(self.charging_link(true, layer, cx));
         parts
+    }
+
+    /// The reverse wireless charging card: its switch and what the charger is
+    /// doing. Only on phones with the SC96281 device or its helper.
+    fn revchg_card(&self, layer: Layer, cx: &mut Context<Self>) -> Div {
+        let state = &self.power.revchg;
+        let on = state.on();
+        let detail = self.revchg_detail(state);
+        let row = self.row(
+            "revchg",
+            Some(Icon::Power),
+            "Reverse wireless charging",
+            Some(detail),
+            (true, true),
+        );
+        let busy = self.power.revchg_busy;
+        let row = self.live(
+            row.child(self.toggle(on)),
+            layer.live() && !busy,
+            cx,
+            move |this, _, cx| this.set_revchg(!on, cx),
+        );
+        island(&self.look).child(row)
+    }
+
+    /// What the reverse wireless charging switch says under its title.
+    fn revchg_detail(&self, state: &revchg::State) -> SharedString {
+        if !state.available {
+            return tr("Off").into();
+        }
+        if state.phase == revchg::Phase::Transfer {
+            return match state.tdie_c {
+                Some(celsius) if celsius > 0 => {
+                    format!("{} · {celsius} °C", tr("Charging another device")).into()
+                }
+                _ => tr("Charging another device").into(),
+            };
+        }
+        if state.on() {
+            return tr("Waiting for device…").into();
+        }
+        match revchg::reason_key(&state.reason) {
+            Some(key) => tr(key).into(),
+            None => tr("Off").into(),
+        }
+    }
+
+    /// Turns reverse wireless charging on or off, off the UI thread.
+    fn set_revchg(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.power.revchg_busy {
+            return;
+        }
+        self.power.revchg_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { revchg::set(on) }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.power.revchg_busy = false;
+                match result {
+                    Ok(state) => {
+                        view.power.revchg = state;
+                        view.power.revchg_read = true;
+                    }
+                    Err(error) => view.note(say(error), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Polls the reverse wireless charger every second while the Battery page
+    /// shows; leaving the page stops it. It never polls in the background.
+    pub(super) fn follow_revchg(&mut self, cx: &mut Context<Self>) {
+        if !self.screen.is_page("battery") || !revchg::supported() {
+            self.reading_revchg = None;
+            return;
+        }
+        if self.reading_revchg.is_some() {
+            return;
+        }
+        self.reading_revchg = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let state = cx.background_spawn(async { revchg::read() }).await;
+                if this
+                    .update(cx, |view, cx| view.take_revchg(state, cx))
+                    .is_err()
+                {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        }));
+    }
+
+    /// Takes a status reading of the reverse wireless charger; notifies only
+    /// when what the card shows changed.
+    pub(super) fn take_revchg(&mut self, state: revchg::State, cx: &mut Context<Self>) {
+        if self.power.revchg_busy {
+            return;
+        }
+        let changed = !self.power.revchg_read || self.power.revchg != state;
+        self.power.revchg = state;
+        self.power.revchg_read = true;
+        if changed {
+            cx.notify();
+        }
     }
 
     /// The row that opens Battery and charging, saying how things stand:

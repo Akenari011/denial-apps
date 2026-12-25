@@ -1,7 +1,10 @@
-//! A portable Wi-Fi hotspot through NetworkManager's D-Bus API. Keeps one
-//! dedicated connection profile (`Denial Hotspot`, mode `ap`, IPv4 `shared`),
-//! starts and stops it on the Wi-Fi device, and follows its phase and the
-//! number of devices sharing it. `follow` runs off the UI thread.
+//! A portable Wi-Fi hotspot. Wi-Fi 5 on 2.4/5 GHz goes through NetworkManager's
+//! D-Bus API, keeping one dedicated connection profile (`Denial Hotspot`, mode
+//! `ap`, IPv4 `shared`). Wi-Fi 6/7 and 6 GHz go through the privileged
+//! `/usr/lib/bixi/bixi-hotspot-ctl` helper (hostapd + dnsmasq + nft), when it
+//! is installed. All settings are also saved to `~/.config/denial/hotspot.json`
+//! so both engines remember them; `follow` runs off the UI thread and reads
+//! the helper's `/run/bixi-hotspot/status.json` on every `REFRESH` poll.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
@@ -40,6 +43,20 @@ const STATE_FAILED: u32 = 120;
 
 /// Said when NetworkManager cannot share IPv4 without dnsmasq.
 pub const DNSMASQ_MISSING: &str = "Install dnsmasq to share this connection";
+
+/// The privileged helper that runs hostapd for Wi-Fi 6/7 and 6 GHz hotspots.
+const HELPER: &str = "/usr/lib/bixi/bixi-hotspot-ctl";
+/// Where the helper leaves its running state and DHCP leases.
+const HELPER_STATUS: &str = "/run/bixi-hotspot/status.json";
+const HELPER_LEASES: &str = "/run/bixi-hotspot/dnsmasq.leases";
+const HELPER_PID: &str = "/run/bixi-hotspot/hostapd.pid";
+/// Said when the helper cannot do what was asked.
+const HELPER_START_FAILED: &str = "The hotspot helper could not start the hotspot";
+const HELPER_STOP_FAILED: &str = "The hotspot helper could not stop the hotspot";
+const HELPER_UNAVAILABLE: &str = "The hotspot helper is not available";
+const HELPER_NO_ANSWER: &str = "The hotspot helper did not answer";
+const HELPER_BAD_NAME: &str = "A hotspot name cannot contain quotes or backslashes";
+const HELPER_BAD_PASSWORD: &str = "A hotspot password cannot contain a vertical bar (|)";
 
 const SETTLE: Duration = Duration::from_millis(150);
 const RETRY: Duration = Duration::from_secs(2);
@@ -92,6 +109,52 @@ impl Band {
     }
 }
 
+/// The Wi-Fi generation the hotspot advertises: 802.11ac, ax or be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Standard {
+    Wifi5,
+    Wifi6,
+    #[default]
+    Wifi7,
+}
+
+impl Standard {
+    pub const LABELS: [&'static str; 3] = ["Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 7"];
+
+    pub fn index(self) -> usize {
+        match self {
+            Standard::Wifi5 => 0,
+            Standard::Wifi6 => 1,
+            Standard::Wifi7 => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            0 => Standard::Wifi5,
+            1 => Standard::Wifi6,
+            _ => Standard::Wifi7,
+        }
+    }
+
+    /// The helper's argument: `5`, `6` or `7`.
+    pub fn number(self) -> &'static str {
+        match self {
+            Standard::Wifi5 => "5",
+            Standard::Wifi6 => "6",
+            Standard::Wifi7 => "7",
+        }
+    }
+
+    pub fn from_number(number: &str) -> Self {
+        match number {
+            "5" => Standard::Wifi5,
+            "6" => Standard::Wifi6,
+            _ => Standard::Wifi7,
+        }
+    }
+}
+
 /// How the hotspot keeps strangers out: WPA2, WPA3, or open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Security {
@@ -124,6 +187,23 @@ impl Security {
     pub fn allowed_on(self, band: Band) -> bool {
         self == Security::Wpa3 || band != Band::A6
     }
+
+    /// The helper's argument and the saved settings' word.
+    pub fn key(self) -> &'static str {
+        match self {
+            Security::Wpa2 => "wpa2",
+            Security::Wpa3 => "wpa3",
+            Security::Open => "open",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "wpa3" => Security::Wpa3,
+            "open" => Security::Open,
+            _ => Security::Wpa2,
+        }
+    }
 }
 
 /// How far the hotspot has come on the Wi-Fi device.
@@ -142,6 +222,7 @@ pub struct Config {
     pub ssid: String,
     pub password: String,
     pub band: Band,
+    pub standard: Standard,
     pub security: Security,
     pub hidden: bool,
 }
@@ -152,6 +233,7 @@ impl Default for Config {
             ssid: default_ssid(),
             password: random_password(),
             band: Band::default(),
+            standard: Standard::default(),
             security: Security::default(),
             hidden: false,
         }
@@ -297,6 +379,288 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+/// What the privileged helper says about the hotspot it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HelperStatus {
+    active: bool,
+    iface: String,
+    band: Option<Band>,
+    standard: Option<Standard>,
+    ssid: Option<String>,
+    security: Option<Security>,
+    hidden: Option<bool>,
+}
+
+/// Whether the hostapd helper is installed where pkexec can run it.
+fn helper_available() -> bool {
+    is_executable(Path::new(HELPER))
+}
+
+/// Whether `config` needs hostapd rather than NetworkManager.
+fn needs_helper(config: &Config) -> bool {
+    config.standard != Standard::Wifi5 || config.band == Band::A6
+}
+
+/// Whether starting `config` goes through the hostapd helper.
+fn use_helper(config: &Config) -> bool {
+    helper_available() && needs_helper(config)
+}
+
+/// The helper's `start` arguments, or why the settings cannot be passed to it.
+fn helper_start_args(config: &Config) -> Result<Vec<String>, String> {
+    if !valid_ssid(&config.ssid) {
+        return Err("A hotspot name needs 1 to 32 characters".into());
+    }
+    if config.ssid.contains('"') || config.ssid.contains('\\') {
+        return Err(HELPER_BAD_NAME.into());
+    }
+    let security = if config.band == Band::A6 {
+        Security::Wpa3
+    } else {
+        config.security
+    };
+    if security != Security::Open {
+        if !valid_password(&config.password) {
+            return Err("A hotspot password needs 8 to 63 characters".into());
+        }
+        if config.password.contains('|') {
+            return Err(HELPER_BAD_PASSWORD.into());
+        }
+    }
+    let mut args = vec![
+        "start".to_owned(),
+        config.ssid.clone(),
+        config.band.nm().to_owned(),
+        config.standard.number().to_owned(),
+        security.key().to_owned(),
+        (if config.hidden { "1" } else { "0" }).to_owned(),
+    ];
+    if security != Security::Open {
+        args.push(config.password.clone());
+    }
+    Ok(args)
+}
+
+/// Why a helper command failed, in words the page can show.
+fn helper_failure(output: &std::process::Output, fallback: &str) -> String {
+    if matches!(output.status.code(), Some(126 | 127)) {
+        "Not allowed to change hotspot settings".into()
+    } else {
+        fallback.into()
+    }
+}
+
+/// Runs the helper through pkexec off the UI thread.
+async fn run_helper(args: Vec<String>) -> Result<std::process::Output, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = std::thread::spawn(move || {
+        let output = std::process::Command::new("pkexec")
+            .arg(HELPER)
+            .args(&args)
+            .output();
+        let _ = tx.send_blocking(output);
+    });
+    rx.recv()
+        .await
+        .map_err(|_| HELPER_NO_ANSWER.to_owned())?
+        .map_err(|error| {
+            eprintln!("settings: hotspot helper: {error}");
+            HELPER_UNAVAILABLE.to_owned()
+        })
+}
+
+fn read_helper_status() -> Option<HelperStatus> {
+    let text = std::fs::read_to_string(HELPER_STATUS).ok()?;
+    parse_helper_status(&text)
+}
+
+fn parse_helper_status(text: &str) -> Option<HelperStatus> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let active = value
+        .get("active")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let iface = value
+        .get("iface")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let band = match value.get("band").and_then(serde_json::Value::as_str) {
+        Some("bg") => Some(Band::Bg24),
+        Some("a") => Some(Band::A5),
+        Some("6ghz") => Some(Band::A6),
+        _ => None,
+    };
+    let standard = value
+        .get("standard")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|number| match number {
+            "5" => Some(Standard::Wifi5),
+            "6" => Some(Standard::Wifi6),
+            "7" => Some(Standard::Wifi7),
+            _ => None,
+        });
+    let ssid = value
+        .get("ssid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|ssid| valid_ssid(ssid))
+        .map(str::to_owned);
+    let security = value
+        .get("security")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|key| match key {
+            "wpa2" => Some(Security::Wpa2),
+            "wpa3" => Some(Security::Wpa3),
+            "open" => Some(Security::Open),
+            _ => None,
+        });
+    let hidden = value.get("hidden").and_then(serde_json::Value::as_bool);
+    Some(HelperStatus {
+        active,
+        iface,
+        band,
+        standard,
+        ssid,
+        security,
+        hidden,
+    })
+}
+
+fn helper_active() -> bool {
+    read_helper_status().is_some_and(|status| status.active)
+}
+
+fn helper_pidfile_exists() -> bool {
+    Path::new(HELPER_PID).exists()
+}
+
+/// Where the page saves all hotspot settings, including the Wi-Fi standard.
+fn saved_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(PathBuf::from(home).join(".config/denial/hotspot.json"))
+}
+
+fn saved_json(config: &Config) -> String {
+    serde_json::json!({
+        "ssid": config.ssid.as_str(),
+        "password": config.password.as_str(),
+        "band": config.band.nm(),
+        "security": config.security.key(),
+        "standard": config.standard.number(),
+        "hidden": config.hidden,
+    })
+    .to_string()
+}
+
+/// Reads a saved config; invalid names or passwords are ignored so the caller
+/// falls back to the NetworkManager profile or the defaults.
+fn parse_saved(text: &str) -> Option<Config> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let ssid = value.get("ssid")?.as_str()?.to_owned();
+    if !valid_ssid(&ssid) {
+        return None;
+    }
+    let password = value
+        .get("password")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let band = match value.get("band").and_then(serde_json::Value::as_str) {
+        Some("a") => Band::A5,
+        Some("6ghz") => Band::A6,
+        _ => Band::Bg24,
+    };
+    let security = Security::from_key(
+        value
+            .get("security")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("wpa2"),
+    );
+    let security = if band == Band::A6 {
+        Security::Wpa3
+    } else {
+        security
+    };
+    if security != Security::Open && !valid_password(&password) {
+        return None;
+    }
+    let standard = Standard::from_number(
+        value
+            .get("standard")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("7"),
+    );
+    let hidden = value
+        .get("hidden")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(Config {
+        ssid,
+        password,
+        band,
+        standard,
+        security,
+        hidden,
+    })
+}
+
+fn load_saved() -> Option<Config> {
+    let path = saved_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_saved(&text)
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Saves the hotspot settings (password included, mode 0600) for both engines.
+fn save_saved(config: &Config) {
+    let Some(path) = saved_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("settings: hotspot config directory: {error}");
+            return;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Err(error) = write_private(&tmp, &saved_json(config)) {
+        eprintln!("settings: hotspot config: {error}");
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        eprintln!("settings: hotspot config: {error}");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 type Settings = HashMap<String, HashMap<String, OwnedValue>>;
 
 /// Talks to NetworkManager over `bus`. Cloning shares the profile cache and
@@ -356,13 +720,35 @@ impl Link {
                 wifi_devices.push(dev_path.clone());
             }
         }
-        let has_device = !wifi_devices.is_empty();
+        let helper = read_helper_status().filter(|status| status.active);
+        let has_device = !wifi_devices.is_empty() || helper_available();
+        let saved = load_saved();
         let found = self.find_profile().await;
-        let config = match &found {
-            Some((conn_path, settings)) => self.read_config(conn_path, settings).await,
-            None => Config::default(),
+        let mut config = match (&saved, &found) {
+            (Some(saved), _) => saved.clone(),
+            (None, Some((conn_path, settings))) => self.read_config(conn_path, settings).await,
+            (None, None) => Config::default(),
         };
-        let mut config = config;
+        if let Some(helper) = &helper {
+            if let Some(band) = helper.band {
+                config.band = band;
+            }
+            if let Some(standard) = helper.standard {
+                config.standard = standard;
+            }
+            if let Some(ssid) = &helper.ssid {
+                config.ssid = ssid.clone();
+            }
+            if let Some(security) = helper.security {
+                config.security = security;
+            }
+            if let Some(hidden) = helper.hidden {
+                config.hidden = hidden;
+            }
+        }
+        if config.band == Band::A6 && config.security != Security::Wpa3 {
+            config.security = Security::Wpa3;
+        }
         let broken = !valid_ssid(&config.ssid)
             || (config.security != Security::Open && !valid_password(&config.password));
         if broken {
@@ -372,13 +758,16 @@ impl Link {
             if config.security != Security::Open && !valid_password(&config.password) {
                 config.password = random_password();
             }
-            if found.is_some() {
+            if found.is_some() || saved.is_some() {
                 let _ = self.ensure_profile(&config).await;
             }
         }
         if found.is_none() && !self.attempted_default.swap(true, Ordering::SeqCst) {
             // Persist the default SSID and generated password in NM once.
             let _ = self.ensure_profile(&config).await;
+        }
+        if saved.as_ref() != Some(&config) {
+            save_saved(&config);
         }
         self.remember_password(&config.password);
 
@@ -400,7 +789,7 @@ impl Link {
             }
         }
 
-        let phase = match active.as_ref().map(|(_, state)| *state) {
+        let nm_phase = match active.as_ref().map(|(_, state)| *state) {
             None => Phase::Off,
             // ActiveConnection state: 1 = activating, 2 = activated, 3 = deactivating.
             Some(3) => Phase::Stopping,
@@ -424,6 +813,11 @@ impl Link {
             }
             Some(_) => Phase::Starting,
         };
+        let phase = if helper.is_some() {
+            Phase::On
+        } else {
+            nm_phase
+        };
         let iface = active
             .as_ref()
             .and_then(|(obj_path, _)| objects.get(*obj_path).and_then(|i| i.get(ACTIVE)))
@@ -438,7 +832,11 @@ impl Link {
             })
             .unwrap_or_default();
         let clients = if phase == Phase::On {
-            client_count(&iface)
+            match &helper {
+                Some(helper) if !helper.iface.is_empty() => helper_client_count(&helper.iface),
+                Some(_) => helper_client_count("wlan0"),
+                None => client_count(&iface),
+            }
         } else {
             0
         };
@@ -510,11 +908,81 @@ impl Link {
         self.apply_config(config).await
     }
 
+    /// Sets the Wi-Fi generation; changing it restarts a running hotspot so
+    /// NetworkManager and the hostapd helper swap engines when needed.
+    pub async fn set_standard(&self, standard: Standard) -> Result<Config, String> {
+        let mut config = self.current_config().await;
+        config.standard = standard;
+        self.apply_config(config).await
+    }
+
     async fn start(&self) -> Result<(), String> {
         if !dnsmasq_available() {
             return Err(DNSMASQ_MISSING.into());
         }
+        let mut config = self.current_config().await;
+        if !valid_ssid(&config.ssid) {
+            config.ssid = default_ssid();
+        }
+        if config.security != Security::Open && !valid_password(&config.password) {
+            config.password = random_password();
+        }
+        if config.band == Band::A6 {
+            config.security = Security::Wpa3;
+        }
+        if use_helper(&config) {
+            return self.start_helper(&config).await;
+        }
+        self.start_nm(&config).await
+    }
+
+    /// Starts the hotspot through hostapd, stopping a NetworkManager hotspot
+    /// first so the two never fight over the interface.
+    async fn start_helper(&self, config: &Config) -> Result<(), String> {
+        let args = helper_start_args(config)?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let objects = props::objects(&self.bus, SERVICE, "/org/freedesktop")
+            .await
+            .map_err(zerr)?;
+        if self.running_active(&objects) {
+            self.deactivate_nm().await?;
+            self.wait_nm_inactive().await;
+        }
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
+        if let Err(error) = self.ensure_profile(config).await {
+            eprintln!("settings: hotspot profile for helper: {error}");
+        }
+        save_saved(config);
+        self.remember_password(&config.password);
+        let output = run_helper(args).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("settings: hotspot helper start: {}", stderr.trim());
+            return Err(helper_failure(&output, HELPER_START_FAILED));
+        }
+        if self.generation.load(Ordering::SeqCst) != generation {
+            // A stop arrived while the helper was starting; take it down again.
+            let _ = self.stop_helper().await;
+            return Ok(());
+        }
+        if !helper_active() {
+            return Err(HELPER_START_FAILED.into());
+        }
+        Ok(())
+    }
+
+    /// Starts the hotspot through NetworkManager; the hostapd helper, if it is
+    /// running or left processes behind, is stopped first.
+    async fn start_nm(&self, config: &Config) -> Result<(), String> {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if helper_active() || helper_pidfile_exists() {
+            self.stop_helper().await?;
+        }
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
         let objects = props::objects(&self.bus, SERVICE, "/org/freedesktop")
             .await
             .map_err(zerr)?;
@@ -558,17 +1026,9 @@ impl Link {
             async_io::Timer::after(SETTLE).await;
         }
 
-        let mut config = self.current_config().await;
-        if !valid_ssid(&config.ssid) {
-            config.ssid = default_ssid();
-        }
-        if config.security != Security::Open && !valid_password(&config.password) {
-            config.password = random_password();
-        }
-        if config.band == Band::A6 {
-            config.security = Security::Wpa3;
-        }
-        let conn_path = self.ensure_profile(&config).await?;
+        let conn_path = self.ensure_profile(config).await?;
+        save_saved(config);
+        self.remember_password(&config.password);
         if self.running_active(&objects) {
             return Ok(());
         }
@@ -614,8 +1074,22 @@ impl Link {
         Err("The hotspot did not start in time".into())
     }
 
-    async fn stop(&self) -> Result<(), String> {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    /// Runs the helper's `stop`; fails when the helper is not installed.
+    async fn stop_helper(&self) -> Result<(), String> {
+        if !helper_available() {
+            return Err(HELPER_UNAVAILABLE.into());
+        }
+        let output = run_helper(vec!["stop".to_owned()]).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("settings: hotspot helper stop: {}", stderr.trim());
+        Err(helper_failure(&output, HELPER_STOP_FAILED))
+    }
+
+    /// Deactivates our NetworkManager hotspot connection, if one is active.
+    async fn deactivate_nm(&self) -> Result<(), String> {
         let objects = props::objects(&self.bus, SERVICE, "/org/freedesktop")
             .await
             .map_err(zerr)?;
@@ -639,28 +1113,68 @@ impl Link {
         Ok(())
     }
 
+    /// Waits until NetworkManager no longer lists our hotspot as active.
+    async fn wait_nm_inactive(&self) {
+        for _ in 0..25 {
+            async_io::Timer::after(Duration::from_millis(200)).await;
+            let Ok(objects) = props::objects(&self.bus, SERVICE, "/org/freedesktop").await else {
+                break;
+            };
+            if !self.running_active(&objects) {
+                break;
+            }
+        }
+    }
+
+    async fn stop(&self) -> Result<(), String> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let mut first_error: Option<String> = None;
+        let config = self.current_config().await;
+        let helper_on = helper_active() || helper_pidfile_exists();
+        if helper_on || (helper_available() && use_helper(&config)) {
+            if let Err(error) = self.stop_helper().await {
+                first_error = Some(error);
+            }
+        }
+        if let Err(error) = self.deactivate_nm().await {
+            first_error.get_or_insert(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Saves `config` and, if the hotspot is on or coming up, restarts it so
-    /// the new SSID, password, security, band or hidden flag takes effect.
+    /// the new SSID, password, security, band, standard or hidden flag takes
+    /// effect, swapping between NetworkManager and the hostapd helper as needed.
     async fn apply_config(&self, mut config: Config) -> Result<Config, String> {
         if config.band == Band::A6 {
             config.security = Security::Wpa3;
         }
-        self.ensure_profile(&config).await?;
+        if use_helper(&config) {
+            // Reject names and passwords hostapd cannot be given before saving.
+            helper_start_args(&config)?;
+            if let Err(error) = self.ensure_profile(&config).await {
+                eprintln!("settings: hotspot profile for helper: {error}");
+            }
+        } else {
+            self.ensure_profile(&config).await?;
+        }
+        save_saved(&config);
         self.remember_password(&config.password);
         let objects = props::objects(&self.bus, SERVICE, "/org/freedesktop")
             .await
             .map_err(zerr)?;
-        if self.running_active(&objects) {
-            self.stop().await?;
-            for _ in 0..25 {
-                async_io::Timer::after(Duration::from_millis(200)).await;
-                let Ok(objects) = props::objects(&self.bus, SERVICE, "/org/freedesktop").await
-                else {
-                    break;
-                };
-                if !self.running_active(&objects) {
-                    break;
-                }
+        let nm_on = self.running_active(&objects);
+        let helper_on = helper_active() || helper_pidfile_exists();
+        if nm_on || helper_on {
+            if helper_on {
+                self.stop_helper().await?;
+            }
+            if nm_on {
+                self.deactivate_nm().await?;
+                self.wait_nm_inactive().await;
             }
             self.start().await?;
         }
@@ -676,6 +1190,9 @@ impl Link {
     }
 
     async fn current_config(&self) -> Config {
+        if let Some(saved) = load_saved() {
+            return saved;
+        }
         match self.find_profile().await {
             Some((path, settings)) => self.read_config(&path, &settings).await,
             None => Config {
@@ -766,6 +1283,7 @@ impl Link {
             ssid,
             password,
             band,
+            standard: Standard::default(),
             security,
             hidden: get::<bool>(wireless, "hidden").unwrap_or(false),
         }
@@ -938,13 +1456,31 @@ fn active_interface(objects: &props::Objects, active: &Props) -> Option<String> 
     get::<String>(Some(dev), "Interface")
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Counts devices on the hostapd helper's AP from its dnsmasq leases and the
+/// kernel's ARP table; unreadable or missing files simply give 0.
+fn helper_client_count(iface: &str) -> usize {
+    let now = unix_now();
+    let mut macs = BTreeSet::new();
+    if let Ok(text) = std::fs::read_to_string(HELPER_LEASES) {
+        macs.extend(lease_macs(&text, now));
+    }
+    if let Ok(arp) = std::fs::read_to_string("/proc/net/arp") {
+        macs.extend(arp_macs(&arp, iface));
+    }
+    macs.len()
+}
+
 /// Counts devices on the hotspot's interface from dnsmasq's lease files and
 /// the kernel's ARP table; unreadable or missing files simply give 0.
 pub fn client_count(iface: &str) -> usize {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = unix_now();
     let mut macs = BTreeSet::new();
     let dir = Path::new("/var/lib/NetworkManager");
     let preferred = dir.join(format!("dnsmasq-{iface}.leases"));
@@ -1141,6 +1677,7 @@ mod tests {
             ssid: "Test AP".into(),
             password: "password123".into(),
             band: Band::A6,
+            standard: Standard::Wifi7,
             security: Security::Wpa3,
             hidden: true,
         };
@@ -1187,5 +1724,142 @@ mod tests {
         assert_eq!(lease_macs(leases, 1_800_000_000).len(), 2);
         let arp = "IP address       HW type     Flags       HW address            Mask     Device\n10.42.0.2     0x1         0x2         aa:bb:cc:dd:ee:01     *        wlan0\n10.42.0.9     0x1         0x2         aa:bb:cc:dd:ee:09     *        wlan0\n10.42.0.8     0x1         0x0         aa:bb:cc:dd:ee:08     *        wlan0\n10.42.0.7     0x1         0x2         aa:bb:cc:dd:ee:07     *        eth0\n";
         assert_eq!(arp_macs(arp, "wlan0").len(), 2);
+    }
+
+    fn owned(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn standard_and_security_map_to_words_and_helper_values() {
+        assert_eq!(Standard::default(), Standard::Wifi7);
+        assert_eq!(Standard::LABELS, ["Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 7"]);
+        for (index, standard) in [Standard::Wifi5, Standard::Wifi6, Standard::Wifi7]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(standard.index(), index);
+            assert_eq!(Standard::from_index(index), standard);
+            assert_eq!(Standard::from_number(standard.number()), standard);
+        }
+        assert_eq!(Standard::from_number("5").number(), "5");
+        assert_eq!(Standard::from_number("unknown"), Standard::Wifi7);
+        for security in [Security::Wpa2, Security::Wpa3, Security::Open] {
+            assert_eq!(Security::from_key(security.key()), security);
+        }
+        assert_eq!(Security::from_key("unknown"), Security::Wpa2);
+    }
+
+    #[test]
+    fn hostapd_is_needed_for_wifi_6_7_and_6_ghz() {
+        let mut config = Config {
+            ssid: "Test AP".into(),
+            password: "password123".into(),
+            band: Band::Bg24,
+            standard: Standard::Wifi5,
+            security: Security::Wpa2,
+            hidden: false,
+        };
+        assert!(!needs_helper(&config));
+        config.band = Band::A5;
+        assert!(!needs_helper(&config));
+        config.standard = Standard::Wifi6;
+        assert!(needs_helper(&config));
+        config.standard = Standard::Wifi7;
+        config.band = Band::Bg24;
+        assert!(needs_helper(&config));
+        config.standard = Standard::Wifi5;
+        config.band = Band::A6;
+        assert!(needs_helper(&config));
+    }
+
+    #[test]
+    fn helper_start_arguments_are_checked() {
+        let mut config = Config {
+            ssid: "Test AP".into(),
+            password: "password123".into(),
+            band: Band::Bg24,
+            standard: Standard::Wifi7,
+            security: Security::Wpa2,
+            hidden: false,
+        };
+        assert_eq!(
+            helper_start_args(&config).unwrap(),
+            owned(&["start", "Test AP", "bg", "7", "wpa2", "0", "password123"])
+        );
+        config.hidden = true;
+        config.security = Security::Open;
+        config.password.clear();
+        assert_eq!(
+            helper_start_args(&config).unwrap(),
+            owned(&["start", "Test AP", "bg", "7", "open", "1"])
+        );
+        config.band = Band::A6;
+        config.security = Security::Wpa2;
+        config.password = "password123".into();
+        assert_eq!(
+            helper_start_args(&config).unwrap(),
+            owned(&["start", "Test AP", "6ghz", "7", "wpa3", "1", "password123"])
+        );
+        config.band = Band::Bg24;
+        config.security = Security::Wpa3;
+        config.ssid = "Bad\"AP".into();
+        assert_eq!(helper_start_args(&config).unwrap_err(), HELPER_BAD_NAME);
+        config.ssid = "Bad\\AP".into();
+        assert_eq!(helper_start_args(&config).unwrap_err(), HELPER_BAD_NAME);
+        config.ssid = "Test AP".into();
+        config.password = "abcd|efgh".into();
+        assert_eq!(helper_start_args(&config).unwrap_err(), HELPER_BAD_PASSWORD);
+    }
+
+    #[test]
+    fn saved_config_round_trips_and_tolerates_missing_fields() {
+        let config = Config {
+            ssid: "Test AP".into(),
+            password: "password123".into(),
+            band: Band::A5,
+            standard: Standard::Wifi6,
+            security: Security::Wpa2,
+            hidden: true,
+        };
+        let text = saved_json(&config);
+        assert_eq!(parse_saved(&text), Some(config));
+
+        let minimal = parse_saved(r#"{"ssid":"Minimal","password":"abcdefgh"}"#).unwrap();
+        assert_eq!(minimal.band, Band::Bg24);
+        assert_eq!(minimal.standard, Standard::Wifi7);
+        assert_eq!(minimal.security, Security::Wpa2);
+        assert!(!minimal.hidden);
+
+        let six =
+            parse_saved(r#"{"ssid":"Six","password":"abcdefgh","band":"6ghz","security":"wpa2"}"#)
+                .unwrap();
+        assert_eq!(six.security, Security::Wpa3);
+        let open = parse_saved(r#"{"ssid":"Open","security":"open"}"#).unwrap();
+        assert_eq!(open.security, Security::Open);
+        assert!(open.password.is_empty());
+
+        assert!(parse_saved(r#"{"ssid":"","password":"abcdefgh"}"#).is_none());
+        assert!(parse_saved(r#"{"ssid":"X","password":"short"}"#).is_none());
+        assert!(parse_saved("not json").is_none());
+    }
+
+    #[test]
+    fn helper_status_is_read_for_engine_state() {
+        let text = r#"{"active":true,"iface":"wlan0","band":"6ghz","standard":"6","ssid":"Test AP","security":"wpa3","hidden":true}"#;
+        let status = parse_helper_status(text).unwrap();
+        assert!(status.active);
+        assert_eq!(status.iface, "wlan0");
+        assert_eq!(status.band, Some(Band::A6));
+        assert_eq!(status.standard, Some(Standard::Wifi6));
+        assert_eq!(status.ssid.as_deref(), Some("Test AP"));
+        assert_eq!(status.security, Some(Security::Wpa3));
+        assert_eq!(status.hidden, Some(true));
+
+        let off = parse_helper_status(r#"{"active":false}"#).unwrap();
+        assert!(!off.active);
+        assert_eq!(off.band, None);
+        assert_eq!(off.standard, None);
+        assert!(parse_helper_status("not json").is_none());
     }
 }
