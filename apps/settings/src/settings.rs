@@ -20,6 +20,7 @@ mod display_controls;
 mod environment;
 mod fingers;
 mod home;
+mod hotspot;
 mod idle_power;
 mod input;
 mod lights;
@@ -451,6 +452,8 @@ enum Dialog {
         network: wifi::Network,
         error: Option<&'static str>,
     },
+    /// The hotspot's WPA2 or WPA3 password.
+    HotspotPassword,
     /// A network that does not say its name; `error` says why it is asked
     /// again.
     Hidden {
@@ -805,6 +808,7 @@ pub struct Settings {
     /// The on-screen keyboard, while a field has it.
     keyboard: Keyboard,
     wifi: Wifi,
+    hotspot: hotspot::HotspotPage,
     mobile: Mobile,
     location: Location,
     power: Power,
@@ -852,6 +856,7 @@ pub struct Settings {
     _wifi: Task<()>,
     /// Joining a network, until it is joined or fails.
     _joining: Task<()>,
+    _hotspot: Task<()>,
     _mobile: Task<()>,
     _location: Task<()>,
     _power: Task<()>,
@@ -1107,8 +1112,10 @@ impl Settings {
             arrival,
             keyboard,
             wifi: Wifi::default(),
+            hotspot: hotspot::HotspotPage::default(),
             _settings: cx.spawn(async move |this, cx| Self::follow_settings(this, cx).await),
             _wifi: cx.spawn(async move |this, cx| Self::follow_wifi(this, cx).await),
+            _hotspot: cx.spawn(async move |this, cx| Self::follow_hotspot(this, cx).await),
             _joining: Task::ready(()),
             mobile: Mobile::default(),
             _mobile: cx.spawn(async move |this, cx| Self::follow_mobile(this, cx).await),
@@ -1818,6 +1825,7 @@ impl Settings {
                 }
                 Content::Settings(sections) => self.page(sections, layer, cx),
                 Content::Wifi => self.wifi_page(layer, cx),
+                Content::Hotspot => self.hotspot_page(layer, cx),
                 Content::Mobile => self.mobile_page(layer, cx),
                 Content::Location => self.location_page(layer, cx),
                 Content::Bluetooth => self.bluetooth_page(layer, cx),

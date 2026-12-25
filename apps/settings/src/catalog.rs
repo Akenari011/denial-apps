@@ -30,6 +30,8 @@ pub enum Content {
     Settings(&'static [Section]),
     /// The phone's Wi-Fi, through its manager: screens of their own.
     Wifi,
+    /// A portable Wi-Fi hotspot, through NetworkManager.
+    Hotspot,
     /// The modem, through dmail.
     Mobile,
     /// The GPS through dmail, and the apps' answers to Denial's location
@@ -75,6 +77,7 @@ pub enum Content {
     Hidden(#[expect(dead_code, reason = "shown once the phone has it")] &'static [Section]),
     /// Listed, but not on the phone yet: its row shows faint and opens
     /// nothing.
+    #[expect(dead_code, reason = "kept for pages not on the phone yet")]
     Unavailable,
 }
 
@@ -342,7 +345,7 @@ pub static GROUPS: &[Group] = &[
                 title: "Hotspot",
                 icon: Icon::Hotspot,
                 summary: "Share this phone's connection",
-                content: Content::Unavailable,
+                content: Content::Hotspot,
             },
         ],
     },
@@ -1490,11 +1493,9 @@ pub fn set_bluetooth(present: bool) {
 pub fn shown(page: &Page) -> bool {
     match page.content {
         Content::Hidden(_) => false,
-        Content::Wifi => WIFI.load(Ordering::Relaxed),
+        Content::Wifi | Content::Hotspot => WIFI.load(Ordering::Relaxed),
         Content::Mobile => MOBILE.load(Ordering::Relaxed),
         Content::Bluetooth => BLUETOOTH.load(Ordering::Relaxed),
-        // A hotspot shares over Wi-Fi.
-        Content::Unavailable if page.id == "hotspot" => WIFI.load(Ordering::Relaxed),
         Content::Monitor(_) => MONITOR.load(Ordering::Relaxed),
         Content::Plugins => crate::plugins::available(),
         Content::Lights => LIGHTS.load(Ordering::Relaxed),
@@ -1651,6 +1652,7 @@ pub fn items() -> impl Iterator<Item = (&'static Page, &'static Section, &'stati
             Content::OutputConfiguration => INPUT_DECK_CONTROLS,
             Content::Display => DISPLAY_SETTINGS,
             Content::Wifi
+            | Content::Hotspot
             | Content::Mobile
             | Content::Location
             | Content::Bluetooth
