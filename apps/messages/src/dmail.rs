@@ -47,6 +47,10 @@ pub trait Messages1 {
     /// follows.
     fn send(&self, peer: &str, text: &str) -> zbus::Result<u64>;
 
+    /// Sends on an explicit 1-based SIM slot without switching the default SIM
+    /// or DDS. Returns an error without storing when that slot is not ready.
+    fn send_on_slot(&self, peer: &str, text: &str, slot: u8) -> zbus::Result<u64>;
+
     /// ConversationRead follows.
     fn mark_read(&self, peer: &str) -> zbus::Result<()>;
 
@@ -103,6 +107,10 @@ pub trait Messages1 {
     fn blocked_changed(&self) -> zbus::Result<()>;
 }
 
+/// Per-SIM snapshot from `Modem1.SimStates`:
+/// `(slot, state, technology, signal, operator, roaming, attached)`.
+pub type SimStatusRow = (u8, String, String, u8, String, bool, bool);
+
 #[proxy(
     interface = "org.dmail.Modem1",
     default_service = "org.dmail",
@@ -118,6 +126,207 @@ pub trait Modem1 {
     #[zbus(property)]
     fn sim_slot(&self) -> zbus::Result<u8>;
 
+    /// Per-slot standby registration states exposed by DSDS-aware dmail.
+    #[zbus(property)]
+    fn sim_states(&self) -> zbus::Result<Vec<SimStatusRow>>;
+
     /// Saved and applied at once.
     fn set_sim_slot(&self, slot: u8) -> zbus::Result<()>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimInfo {
+    pub slot: u8,
+    pub state: String,
+    pub operator: String,
+    pub roaming: bool,
+    pub attached: bool,
+}
+
+impl SimInfo {
+    pub fn registered(&self) -> bool {
+        self.state == "registered"
+    }
+}
+
+pub fn parse_sim_states(rows: &[SimStatusRow]) -> Vec<SimInfo> {
+    let mut sims: Vec<SimInfo> = rows
+        .iter()
+        .filter(|r| r.0 == 1 || r.0 == 2)
+        .map(|r| SimInfo {
+            slot: r.0,
+            state: r.1.clone(),
+            operator: r.4.trim().to_owned(),
+            roaming: r.5,
+            attached: r.6,
+        })
+        .collect();
+    sims.sort_by_key(|s| s.slot);
+    sims
+}
+
+pub fn has_dual_sim(sims: &[SimInfo]) -> bool {
+    sims.len() >= 2
+}
+
+/// Resolves the effective SIM slot for a thread without touching DDS: uses
+/// the thread's explicit pick while present, else dmail's `sim_slot`, else
+/// the first present slot or 1.
+pub fn effective_send_slot(sims: &[SimInfo], sim_slot: u8, chosen: Option<u8>) -> u8 {
+    if let Some(slot) = chosen
+        && (slot == 1 || slot == 2)
+        && (sims.is_empty() || sims.iter().any(|s| s.slot == slot))
+    {
+        return slot;
+    }
+    if (sim_slot == 1 || sim_slot == 2)
+        && (sims.is_empty() || sims.iter().any(|s| s.slot == sim_slot))
+    {
+        return sim_slot;
+    }
+    sims.first().map_or(1, |s| s.slot)
+}
+
+/// Returns the next present slot when cycling the composer's SIM badge.
+pub fn next_send_slot(sims: &[SimInfo], current: u8) -> u8 {
+    if sims.len() < 2 {
+        return current;
+    }
+    let idx = sims.iter().position(|s| s.slot == current).unwrap_or(0);
+    sims[(idx + 1) % sims.len()].slot
+}
+
+/// State string to validate before sending: checks the chosen slot's entry in
+/// `sim_states` when available, else falls back to legacy `Modem1.State`.
+pub fn send_state_for_slot<'a>(
+    sims: &'a [SimInfo],
+    slot: u8,
+    fallback_modem_state: &'a str,
+) -> &'a str {
+    if let Some(info) = sims.iter().find(|s| s.slot == slot) {
+        return info.state.as_str();
+    }
+    fallback_modem_state
+}
+
+/// Short badge label for the composer (`SIM 1`, or `SIM 1 · Operator`).
+pub fn sim_badge_label(slot: u8, sims: &[SimInfo]) -> String {
+    let op = sims
+        .iter()
+        .find(|s| s.slot == slot)
+        .map(|s| s.operator.trim())
+        .unwrap_or("");
+    if op.is_empty() {
+        format!("SIM {slot}")
+    } else {
+        let short: String = op.chars().take(6).collect();
+        format!("SIM {slot} · {short}")
+    }
+}
+
+/// Pure sending eligibility check for a given modem/slot state string.
+/// Returns `None` when sending is allowed, else `(kind, english_reason)`.
+pub fn send_block_reason(state: &str) -> Option<(SendBlock, &'static str)> {
+    match state {
+        "registered" => None,
+        "no-sim" => Some((SendBlock::Sim, "No SIM card")),
+        "locked" => Some((SendBlock::Lock, "The SIM is locked")),
+        "failed" => Some((SendBlock::Alert, "The modem is not working")),
+        _ => Some((SendBlock::Network, "No mobile network")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendBlock {
+    Sim,
+    Lock,
+    Alert,
+    Network,
+}
+
+/// Whether a `SendOnSlot` failure means an older `dmail` lacking the method
+/// (safe to fall back to `Send`). Real modem/slot errors never fall back so a
+/// message is never silently routed through the wrong SIM.
+pub fn should_fallback_send(error: &zbus::Error) -> bool {
+    let text = error.to_string();
+    text.contains("UnknownMethod")
+        || text.contains("No such method")
+        || text.contains("UnknownInterface")
+}
+
+pub async fn send_on_slot_with_fallback(
+    dmail: &Messages1Proxy<'_>,
+    peer: &str,
+    text: &str,
+    slot: u8,
+) -> zbus::Result<u64> {
+    match dmail.send_on_slot(peer, text, slot).await {
+        Ok(id) => Ok(id),
+        Err(error) if should_fallback_send(&error) => dmail.send(peer, text).await,
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(slot: u8, state: &str, op: &str) -> SimStatusRow {
+        (slot, state.into(), "5g".into(), 65, op.into(), false, true)
+    }
+
+    #[test]
+    fn cannot_send_checks_selected_sim_not_only_primary() {
+        let sims = parse_sim_states(&[
+            row(1, "searching", "中国移动"),
+            row(2, "registered", "中国联通"),
+        ]);
+        // Primary SIM 1 has no service -> blocked; SIM 2 is registered -> allowed!
+        let s1 = send_state_for_slot(&sims, 1, "searching");
+        let s2 = send_state_for_slot(&sims, 2, "searching");
+        assert_eq!(
+            send_block_reason(s1),
+            Some((SendBlock::Network, "No mobile network"))
+        );
+        assert_eq!(send_block_reason(s2), None);
+
+        // Legacy dmail (empty sim_states) falls back to Modem1.State.
+        assert_eq!(send_state_for_slot(&[], 2, "registered"), "registered");
+        assert_eq!(send_block_reason(send_state_for_slot(&[], 2, "locked")), Some((SendBlock::Lock, "The SIM is locked")));
+    }
+
+    #[test]
+    fn resolves_and_cycles_per_thread_slot() {
+        let sims = parse_sim_states(&[row(1, "registered", "CMCC"), row(2, "registered", "CU")]);
+        assert!(has_dual_sim(&sims));
+        assert_eq!(effective_send_slot(&sims, 1, None), 1);
+        assert_eq!(effective_send_slot(&sims, 1, Some(2)), 2);
+        assert_eq!(next_send_slot(&sims, 1), 2);
+        assert_eq!(next_send_slot(&sims, 2), 1);
+        assert_eq!(sim_badge_label(1, &sims), "SIM 1 · CMCC");
+        let only_two = parse_sim_states(&[row(2, "registered", "")]);
+        assert!(!has_dual_sim(&only_two));
+        assert_eq!(effective_send_slot(&only_two, 1, Some(1)), 2);
+        assert_eq!(sim_badge_label(2, &only_two), "SIM 2");
+    }
+
+    #[test]
+    fn falls_back_only_when_send_on_slot_is_missing() {
+        let missing = zbus::Error::MethodError(
+            "org.freedesktop.DBus.Error.UnknownMethod".try_into().unwrap(),
+            Some("No such method 'SendOnSlot'".into()),
+            zbus::message::Message::method_call("/", "Ping")
+                .build(&())
+                .unwrap(),
+        );
+        let not_ready = zbus::Error::MethodError(
+            "org.dmail.Error.NotReady".try_into().unwrap(),
+            Some("SIM 2 is not registered".into()),
+            zbus::message::Message::method_call("/", "Ping")
+                .build(&())
+                .unwrap(),
+        );
+        assert!(should_fallback_send(&missing));
+        assert!(!should_fallback_send(&not_ready));
+    }
 }

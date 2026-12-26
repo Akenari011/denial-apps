@@ -186,7 +186,7 @@ impl Calls {
                 Fill::Clear,
                 live,
                 cx,
-                move |this, window, cx| this.dial(dial.clone(), window, cx),
+                move |this, window, cx| this.request_dial(dial.clone(), window, cx),
             ));
         if live {
             let who = self.who(&number);
@@ -215,7 +215,7 @@ impl Calls {
                 Fill::Clear,
                 true,
                 cx,
-                move |this, window, cx| this.dial(dial.clone(), window, cx),
+                move |this, window, cx| this.request_dial(dial.clone(), window, cx),
             ),
             self.button(
                 "message",

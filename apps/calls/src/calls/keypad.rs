@@ -9,10 +9,12 @@ use std::ops::Range;
 
 use denial_contacts::same_number;
 use denial_look::INSET;
-use denial_look_gpui::{Icon, island, island_run, solid};
+use denial_look_gpui::{Icon, control_fill, control_radius, icon, island, island_run, solid};
 use gpui::{
     Context, Div, FontWeight, SharedString, StyledText, Window, div, prelude::*, px, relative,
 };
+
+use crate::voice::sim_badge_label;
 
 use super::parts::{Face, Fill, ROW_AVATAR, Segment};
 use super::{Calls, Layer, Screen};
@@ -305,7 +307,68 @@ impl Calls {
             .child(self.keys("key", KEY, live, cx, |this, key, cx| {
                 this.press_key(key, cx)
             }))
+            .children(self.sim_selector(live, cx))
             .child(call)
+    }
+
+    /// Compact explicit SIM 1 / SIM 2 selector shown on the keypad when two
+    /// SIMs are present. Toggling only updates `selected_sim` (never DDS).
+    fn sim_selector(&self, live: bool, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.dual_sim() {
+            return None;
+        }
+        let palette = &self.look.palette;
+        let radius = control_radius(&self.look);
+        let mut row = div()
+            .flex()
+            .gap(px(6.))
+            .p(px(4.))
+            .rounded(radius)
+            .bg(control_fill(&self.look));
+        for sim in &self.sim_states {
+            let slot = sim.slot;
+            let chosen = slot == self.selected_sim;
+            let bg = if chosen {
+                solid(self.look.accent)
+            } else {
+                denial_look_gpui::color(palette.foreground, 0.0)
+            };
+            let ink = if chosen {
+                self.look.on_accent
+            } else {
+                palette.foreground
+            };
+            let mut label = sim_badge_label(slot, &self.sim_states);
+            if !sim.registered() {
+                label = format!("{label} · {}", tr("No service"));
+            }
+            let mut chip = div()
+                .id(("keypad-sim", slot as usize))
+                .flex_1()
+                .min_w_0()
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(radius)
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(solid(ink))
+                .when(!sim.registered() && !chosen, |d| d.opacity(0.6))
+                .child(icon(Icon::Sim, px(15.), solid(ink)))
+                .child(div().truncate().child(label));
+            if live {
+                chip = chip.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_sim(slot, cx);
+                }));
+            }
+            row = row.child(chip);
+        }
+        Some(row)
     }
 
     /// The typed number, large, on its island, and under it whose it is
@@ -424,7 +487,7 @@ impl Calls {
                     Fill::Clear,
                     live,
                     cx,
-                    move |this, window, cx| this.dial(dial.clone(), window, cx),
+                    move |this, window, cx| this.request_dial(dial.clone(), window, cx),
                 ));
             if live {
                 let typed = keyable(&number);

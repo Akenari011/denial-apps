@@ -220,7 +220,7 @@ impl Calls {
                 Fill::Clear,
                 true,
                 cx,
-                move |this, window, cx| this.dial(dial.clone(), window, cx),
+                move |this, window, cx| this.request_dial(dial.clone(), window, cx),
             ));
             buttons.push(self.button(
                 "message",
@@ -426,7 +426,7 @@ impl Calls {
         if layer.live() {
             row = row.on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.dial(number.clone(), window, cx);
+                this.request_dial(number.clone(), window, cx);
             }));
         }
         self.segment(Segment::ALONE, None, Some(self.look.accent), None, row)
@@ -469,7 +469,7 @@ impl Calls {
                 Fill::Clear,
                 live,
                 cx,
-                move |this, window, cx| this.dial(number.clone(), window, cx),
+                move |this, window, cx| this.request_dial(number.clone(), window, cx),
             ));
         }
         if live {
@@ -678,7 +678,7 @@ impl Calls {
         let mut group = glass_group(&self.look).flex().p(px(4.)).gap(px(4.));
         if let Some(number) = number.clone() {
             group = group.child(self.command("call", Icon::Phone, tr("Call"), live, cx, {
-                move |this, window, cx| this.dial(number.clone(), window, cx)
+                move |this, window, cx| this.request_dial(number.clone(), window, cx)
             }));
         }
         if let Some(number) = number.clone() {
@@ -811,7 +811,7 @@ impl Calls {
                     Fill::Control,
                     live,
                     cx,
-                    move |this, window, cx| this.dial(dial.clone(), window, cx),
+                    move |this, window, cx| this.request_dial(dial.clone(), window, cx),
                 ));
             if live {
                 row = self.long_press(row, cx, move |this, cx| {

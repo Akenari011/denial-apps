@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use ::messages::dmail::{
     BlockedRow, ConversationPartRow, ConversationRow, FoundRow, MessageRow, Messages1Proxy,
-    Modem1Proxy,
+    Modem1Proxy, SendBlock, SimInfo, SimStatusRow, effective_send_slot, has_dual_sim,
+    next_send_slot, parse_sim_states, send_block_reason, send_on_slot_with_fallback,
+    send_state_for_slot,
 };
 use denial_contacts::{Contacts, Watch, dialable, same_number};
 use denial_look::mobile::{
@@ -95,6 +97,7 @@ enum Event {
     Owner(bool),
     Modem(String),
     Slot(u8),
+    SimStates(Vec<SimStatusRow>),
     Reports(bool),
     Received(String),
     Changed(u64, String),
@@ -301,6 +304,11 @@ pub struct Messages {
     modem: String,
     /// The SIM dmail uses, 1 or 2; 0 until dmail says.
     sim_slot: u8,
+    /// Per-slot standby states reported by `Modem1.SimStates`.
+    sim_states: Vec<SimInfo>,
+    /// Per-thread explicit outgoing SIM slot chosen in the composer.
+    /// Never calls `SetSimSlot`.
+    thread_send_slots: HashMap<String, u8>,
     /// Whether dmail asks for delivery reports.
     delivery_reports: bool,
     /// The numbers and sender names dmail blocks.
@@ -445,6 +453,8 @@ impl Messages {
             link: Link::Connecting,
             modem: String::new(),
             sim_slot: 0,
+            sim_states: Vec::new(),
+            thread_send_slots: HashMap::new(),
             delivery_reports: false,
             blocked: Vec::new(),
             blocked_messages: Vec::new(),
@@ -603,6 +613,9 @@ impl Messages {
             .receive_sim_slot_changed()
             .await
             .then(|change| async move { Event::Slot(change.get().await.unwrap_or_default()) });
+        let sim_states = modem.receive_sim_states_changed().await.then(|change| async move {
+            Event::SimStates(change.get().await.unwrap_or_default())
+        });
         let reports = dmail
             .receive_delivery_reports_changed()
             .await
@@ -637,6 +650,7 @@ impl Messages {
         Ok(owners
             .or(states)
             .or(slots)
+            .or(sim_states)
             .or(reports)
             .or(received)
             .or(changed)
@@ -653,6 +667,7 @@ impl Messages {
             Event::Owner(false) => self.link = Link::Unavailable(NOT_RUNNING),
             Event::Modem(state) => self.modem = state,
             Event::Slot(slot) => self.sim_slot = slot,
+            Event::SimStates(rows) => self.sim_states = parse_sim_states(&rows),
             Event::Reports(enabled) => self.delivery_reports = enabled,
             Event::Received(peer) => self.received(&peer, cx),
             Event::Changed(id, state) => self.changed(id, state, cx),
@@ -692,21 +707,28 @@ impl Messages {
         cx: &mut AsyncApp,
     ) -> gpui::Result<()> {
         let read = async {
+            let sim_states = modem
+                .inner()
+                .get_property::<Vec<SimStatusRow>>("SimStates")
+                .await
+                .unwrap_or_default();
             zbus::Result::Ok((
                 conversations(dmail).await?,
                 dmail.list_blocked().await?,
                 modem.state().await?,
                 modem.sim_slot().await?,
+                sim_states,
                 dmail.delivery_reports().await?,
             ))
         };
         let read = read.await;
         this.update(cx, |view, cx| {
             match read {
-                Ok((rows, blocked, state, slot, reports)) => {
+                Ok((rows, blocked, state, slot, sim_states, reports)) => {
                     view.link = Link::Ready(dmail.clone());
                     view.modem = state;
                     view.sim_slot = slot;
+                    view.sim_states = parse_sim_states(&sim_states);
                     view.delivery_reports = reports;
                     view.blocked = blocked;
                     view.merge(rows);
@@ -854,13 +876,37 @@ impl Messages {
             .is_some_and(|index| self.conversations[index].sample)
     }
 
+    pub(super) fn dual_sim(&self) -> bool {
+        has_dual_sim(&self.sim_states)
+    }
+
+    pub(super) fn send_slot_for(&self, peer: &str) -> u8 {
+        effective_send_slot(
+            &self.sim_states,
+            self.sim_slot,
+            self.thread_send_slots.get(peer).copied(),
+        )
+    }
+
+    pub(super) fn cycle_send_slot(&mut self, peer: String, cx: &mut Context<Self>) {
+        if !self.dual_sim() {
+            return;
+        }
+        let current = self.send_slot_for(&peer);
+        let next = next_send_slot(&self.sim_states, current);
+        if next != current {
+            self.thread_send_slots.insert(peer, next);
+            cx.notify();
+        }
+    }
+
     /// Why a message to `peer` would fail now, if it would, with its icon. A
     /// sample's messages go nowhere, so they never fail.
     fn cannot_send_to(&self, peer: &str) -> Option<(Icon, &'static str)> {
         if self.is_sample(peer) {
             None
         } else {
-            self.cannot_send()
+            self.cannot_send_for_slot(self.send_slot_for(peer))
         }
     }
 
@@ -889,17 +935,26 @@ impl Messages {
         }
     }
 
-    /// Why a message would fail now, if it would, with its icon.
-    fn cannot_send(&self) -> Option<(Icon, &'static str)> {
-        match (&self.link, self.modem.as_str()) {
-            (Link::Connecting, _) => Some((Icon::Network, tr("Connecting to the modem service"))),
-            (Link::Unavailable(reason), _) => Some((Icon::Alert, tr(reason))),
-            (Link::Ready(_), "registered") => None,
-            (_, "no-sim") => Some((Icon::Sim, tr("No SIM card"))),
-            (_, "locked") => Some((Icon::Lock, tr("The SIM is locked"))),
-            (_, "failed") => Some((Icon::Alert, tr("The modem is not working"))),
-            _ => Some((Icon::Network, tr("No mobile network"))),
+    /// Why a message on `slot` would fail now, if it would, with its icon.
+    /// Uses `Modem1.SimStates` for the selected slot when available so a
+    /// registered secondary SIM can send even while the primary SIM lacks
+    /// service.
+    fn cannot_send_for_slot(&self, slot: u8) -> Option<(Icon, &'static str)> {
+        match &self.link {
+            Link::Connecting => return Some((Icon::Network, tr("Connecting to the modem service"))),
+            Link::Unavailable(reason) => return Some((Icon::Alert, tr(reason))),
+            Link::Ready(_) => {}
         }
+        let state = send_state_for_slot(&self.sim_states, slot, self.modem.as_str());
+        send_block_reason(state).map(|(kind, reason)| {
+            let icon = match kind {
+                SendBlock::Sim => Icon::Sim,
+                SendBlock::Lock => Icon::Lock,
+                SendBlock::Alert => Icon::Alert,
+                SendBlock::Network => Icon::Network,
+            };
+            (icon, tr(reason))
+        })
     }
 
     /// Runs `call` on dmail in the background; a failure is logged as
@@ -1502,11 +1557,12 @@ impl Messages {
         let Some(dmail) = self.dmail() else {
             return;
         };
+        let slot = self.send_slot_for(&peer);
         self.composer.update(cx, |composer, cx| composer.clear(cx));
         self.drafts.set(&peer, "");
         self.thread_list.scroll_to_end();
         cx.spawn(async move |this, cx| {
-            let sent = dmail.send(&peer, &text).await;
+            let sent = send_on_slot_with_fallback(&dmail, &peer, &text, slot).await;
             let _ = this.update(cx, |view, cx| match sent {
                 // MessageChanged settles its state.
                 Ok(_) => view.refresh(&peer, cx),
@@ -1547,8 +1603,9 @@ impl Messages {
         let Some(dmail) = self.dmail() else {
             return;
         };
+        let slot = self.send_slot_for(&peer);
         cx.spawn(async move |this, cx| {
-            let sent = match dmail.send(&peer, &text).await {
+            let sent = match send_on_slot_with_fallback(&dmail, &peer, &text, slot).await {
                 Ok(_) => dmail.delete(id).await,
                 Err(error) => Err(error),
             };

@@ -16,6 +16,7 @@ use super::parts::{Face, Fill, ICON, place};
 use super::{Confirm, Held, Layer, Link, Messages, Motion, Overlay, Picture};
 use crate::data::{self, Attachment, Message};
 use crate::segments;
+use ::messages::dmail::sim_badge_label;
 use denial_look_gpui::input;
 
 /// Space beside the bubbles.
@@ -497,6 +498,43 @@ impl Messages {
                 .text_color(solid(palette.secondary))
                 .child(icon(Icon::Send, px(ICON), solid(palette.secondary)))
         };
+        let sim_switch = self.dual_sim().then(|| {
+            let slot = self.send_slot_for(peer);
+            let label = sim_badge_label(slot, &self.sim_states);
+            let registered = self
+                .sim_states
+                .iter()
+                .find(|s| s.slot == slot)
+                .is_some_and(|s| s.registered());
+            let switch_peer = peer.clone();
+            let ink = if registered {
+                palette.foreground
+            } else {
+                palette.error
+            };
+            let mut badge = glass_island(&self.look)
+                .id("composer-sim-switch")
+                .flex_none()
+                .h(px(TOUCH))
+                .px(px(10.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(solid(ink))
+                .child(icon(Icon::Sim, px(14.), solid(ink)))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
+            if layer.live() {
+                badge = badge.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cycle_send_slot(switch_peer.clone(), cx);
+                }));
+            }
+            badge
+        });
         div()
             .flex()
             .flex_col()
@@ -505,17 +543,25 @@ impl Messages {
             // The field grows upwards as the text wraps; Send stays at its
             // foot.
             .child(
-                div().flex().items_end().gap(px(INSET)).child(field).child(
-                    send.flex_none()
-                        .size(px(TOUCH))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        // A press on Send leaves the focus in the composer, so
-                        // the keyboard stays up for the next message.
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
-                ),
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(INSET))
+                    .child(field)
+                    .children(sim_switch)
+                    .child(
+                        send.flex_none()
+                            .size(px(TOUCH))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            // A press on Send leaves the focus in the composer, so
+                            // the keyboard stays up for the next message.
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            }),
+                    ),
             )
             .into_any_element()
     }

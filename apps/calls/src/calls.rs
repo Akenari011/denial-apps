@@ -10,7 +10,7 @@ mod keypad;
 mod parts;
 mod recents;
 
-use denial_look::words::tr;
+use denial_look::words::{fill, tr};
 use futures_lite::StreamExt;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -25,12 +25,15 @@ use denial_look::{
     INSET, Look, SettingsWatch, Tween, decelerate, ease_in_cubic, ease_out_cubic, motion, stagger,
 };
 use denial_look_gpui::input::TextInput;
-use denial_look_gpui::{backing, modal_layer, modal_sheet, solid};
+use denial_look_gpui::{
+    Icon, backing, control_fill, control_radius, icon, modal_island, modal_layer, modal_sheet,
+    solid,
+};
 use gpui::{
     AnyElement, App, AsyncApp, AsyncWindowContext, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Focusable, Font, FontFallbacks, KeyDownEvent, KeyboardInset, ListAlignment,
-    ListState, SharedString, Stateful, Subscription, Task, WeakEntity, Window, actions, div,
-    prelude::*, px,
+    FocusHandle, Focusable, Font, FontFallbacks, FontWeight, KeyDownEvent, KeyboardInset,
+    ListAlignment, ListState, SharedString, Stateful, Subscription, Task, WeakEntity, Window,
+    actions, div, prelude::*, px,
 };
 
 use crate::data::{self, Call};
@@ -38,7 +41,11 @@ use crate::local::{Favourites, Flag};
 use crate::people::People;
 use crate::samples;
 use crate::session;
-use crate::voice::{CallAudio1Proxy, CallRow, LoggedCall, Voice1Proxy};
+use crate::voice::{
+    CallAudio1Proxy, CallRow, LoggedCall, Modem1Proxy, SimInfo, SimStatusRow, Voice1Proxy,
+    call_slot_for, default_call_slot, has_dual_sim, parse_sim_states, should_fallback_dial,
+    sim_badge_label,
+};
 
 actions!(calls, [Back]);
 
@@ -117,6 +124,8 @@ enum Overlay {
     /// The menu, under the top group.
     Menu,
     Confirm(Confirm),
+    /// Explicit SIM 1 / SIM 2 picker before placing a call from Recents or Contacts.
+    PickSim(String),
 }
 
 /// Which of the screens drawn at once: the one shown, or the one leaving
@@ -333,6 +342,8 @@ struct Live {
     keypad: bool,
     /// What was sent with the in-call keypad.
     tones: String,
+    /// Physical 1-based SIM slot carrying this call, when known.
+    slot: Option<u8>,
     /// Moves the call on and its clock with it; replaced on each change.
     _clock: Task<()>,
 }
@@ -447,6 +458,14 @@ pub struct Calls {
     voice: Option<Voice1Proxy<'static>>,
     /// dmail's calls as last told.
     rows: Vec<CallRow>,
+    /// `(exposed_call_id, physical_slot)` reported by `Voice1.CallSlots`.
+    call_slots: Vec<(u8, u8)>,
+    /// dmail's default slot (`Modem1.SimSlot`).
+    sim_slot: u8,
+    /// User-selected SIM slot for outgoing calls (never calls `SetSimSlot`).
+    selected_sim: u8,
+    /// Present SIM slots reported by `Modem1.SimStates`.
+    sim_states: Vec<SimInfo>,
     /// dmail's id of the call last taken off the screen, while dmail still
     /// lists it.
     gone: Option<u8>,
@@ -551,6 +570,10 @@ impl Calls {
             locked: false,
             voice: None,
             rows: Vec::new(),
+            call_slots: Vec::new(),
+            sim_slot: 0,
+            selected_sim: 1,
+            sim_states: Vec::new(),
             gone: None,
             overlay: None,
             notice: None,
@@ -642,25 +665,57 @@ impl Calls {
     ) -> gpui::Result<()> {
         let bus = zbus::Connection::system().await?;
         let voice = Voice1Proxy::new(&bus).await?;
-        // Each change reads the calls and the log afresh: dmail coming back
+        let modem = Modem1Proxy::new(&bus).await?;
+        // Each change reads the calls, slots and log afresh: dmail coming back
         // has its own.
         let owners = voice.inner().receive_owner_changed().await?.map(|_| ());
         let changes = voice.receive_calls_changed().await.map(|_| ());
+        let call_slot_changes = voice.receive_call_slots_changed().await.map(|_| ());
+        let sim_slot_changes = modem.receive_sim_slot_changed().await.map(|_| ());
+        let sim_state_changes = modem.receive_sim_states_changed().await.map(|_| ());
         let logged = voice.receive_call_logged().await?.map(|_| ());
         let deleted = voice.receive_call_log_deleted().await?.map(|_| ());
-        let mut events = pin!(owners.or(changes).or(logged).or(deleted));
+        let mut events = pin!(
+            owners
+                .or(changes)
+                .or(call_slot_changes)
+                .or(sim_slot_changes)
+                .or(sim_state_changes)
+                .or(logged)
+                .or(deleted)
+        );
         loop {
             let read = async {
                 let rows = voice.inner().get_property::<Vec<CallRow>>("Calls").await?;
-                zbus::Result::Ok((rows, voice.list_call_log(0, LOG).await?))
+                let log = voice.list_call_log(0, LOG).await?;
+                let call_slots = voice
+                    .inner()
+                    .get_property::<Vec<(u8, u8)>>("CallSlots")
+                    .await
+                    .unwrap_or_default();
+                let sim_slot = modem
+                    .inner()
+                    .get_property::<u8>("SimSlot")
+                    .await
+                    .unwrap_or(0);
+                let sim_states = modem
+                    .inner()
+                    .get_property::<Vec<SimStatusRow>>("SimStates")
+                    .await
+                    .unwrap_or_default();
+                zbus::Result::Ok((rows, log, call_slots, sim_slot, sim_states))
             };
             let read = read.await;
             this.update_in(cx, |view, window, cx| match read {
-                Ok((rows, log)) => {
+                Ok((rows, log, call_slots, sim_slot, sim_states)) => {
                     view.take_log(log);
+                    view.take_modem_info(sim_slot, sim_states, call_slots);
                     view.take_calls(Some(&voice), rows, window, cx)
                 }
-                Err(_) => view.take_calls(None, Vec::new(), window, cx),
+                Err(_) => {
+                    view.take_modem_info(0, Vec::new(), Vec::new());
+                    view.take_calls(None, Vec::new(), window, cx)
+                }
             })?;
             if events.next().await.is_none() {
                 return Ok(());
@@ -691,6 +746,46 @@ impl Calls {
         self.log.extend(logged.into_iter().map(data::logged));
         self.log.sort_by_key(|call| std::cmp::Reverse(call.time));
         self.recents.reset(0);
+    }
+
+    fn take_modem_info(
+        &mut self,
+        sim_slot: u8,
+        sim_states: Vec<SimStatusRow>,
+        call_slots: Vec<(u8, u8)>,
+    ) {
+        let prev_default = self.sim_slot;
+        self.sim_slot = sim_slot;
+        self.sim_states = parse_sim_states(&sim_states);
+        self.call_slots = call_slots;
+        let current = if prev_default == 0 && self.selected_sim == 1 {
+            // Before dmail reported its default slot, follow it on first read.
+            0
+        } else {
+            self.selected_sim
+        };
+        self.selected_sim = default_call_slot(&self.sim_states, self.sim_slot, current);
+    }
+
+    pub(super) fn select_sim(&mut self, slot: u8, cx: &mut Context<Self>) {
+        if (slot == 1 || slot == 2) && self.selected_sim != slot {
+            self.selected_sim = slot;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dual_sim(&self) -> bool {
+        has_dual_sim(&self.sim_states)
+    }
+
+    pub(super) fn live_sim_badge(&self, live: &Live) -> Option<String> {
+        if !self.dual_sim() {
+            return None;
+        }
+        let slot = live
+            .slot
+            .or_else(|| live.modem.and_then(|id| call_slot_for(id, &self.call_slots)))?;
+        Some(sim_badge_label(slot, &self.sim_states))
     }
 
     /// Takes dmail's calls: the one on screen follows its row, and a call
@@ -727,7 +822,12 @@ impl Calls {
             };
             let was_ringing = matches!(live.phase, Phase::Ringing);
             let ended = match row {
-                Some(row) => live.follow(row),
+                Some(row) => {
+                    if let Some(slot) = call_slot_for(row.0, &self.call_slots) {
+                        live.slot = Some(slot);
+                    }
+                    live.follow(row)
+                }
                 None => live.listed,
             };
             if ended {
@@ -749,7 +849,8 @@ impl Calls {
             return;
         };
         let (id, number, direction, ..) = &row;
-        self.ring(number.clone(), direction == "in", Some(*id), window, cx);
+        let slot = call_slot_for(*id, &self.call_slots);
+        self.ring(number.clone(), direction == "in", Some(*id), slot, window, cx);
         if let Some(live) = self.live.as_mut() {
             live.follow(&row);
         }
@@ -820,9 +921,36 @@ impl Calls {
         self.next_id
     }
 
-    /// Places a call to `number`. One call at a time: while one runs, its
-    /// screen shows instead.
+    /// Opens the explicit SIM picker when dual SIMs are present; otherwise
+    /// dials straight away on the active slot.
+    fn request_dial(&mut self, number: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.as_ref().is_some_and(|live| !live.ended()) {
+            return self.open(Screen::Call, window, cx);
+        }
+        if dialable(&number).is_none() {
+            return self.note(tr("Not a phone number"), cx);
+        }
+        if self.dual_sim() {
+            self.show(Overlay::PickSim(number), cx);
+        } else {
+            self.dial_on_slot(number, self.selected_sim, window, cx);
+        }
+    }
+
+    /// Places a call to `number` using the keypad's selected SIM slot.
     fn dial(&mut self, number: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.dial_on_slot(number, self.selected_sim, window, cx);
+    }
+
+    /// Places a call to `number` on an explicit 1-based SIM slot without
+    /// calling `SetSimSlot`. Falls back to `Dial` only on older `dmail`.
+    fn dial_on_slot(
+        &mut self,
+        number: String,
+        slot: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.live.as_ref().is_some_and(|live| !live.ended()) {
             return self.open(Screen::Call, window, cx);
         }
@@ -832,14 +960,24 @@ impl Calls {
         let Some(voice) = self.voice.clone() else {
             return self.note(tr("The modem service is not running"), cx);
         };
+        let slot = if slot == 1 || slot == 2 {
+            slot
+        } else {
+            self.selected_sim
+        };
+        self.selected_sim = slot;
         self.overlay = None;
         self.last_dialled = Some(number.clone());
-        self.ring(number, false, None, window, cx);
+        self.ring(number, false, None, Some(slot), window, cx);
         let Some(id) = self.live.as_ref().map(|live| live.id) else {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
-            let dialled = voice.dial(&digits).await;
+            let dialled = match voice.dial_on_slot(&digits, slot).await {
+                Ok(modem) => Ok(modem),
+                Err(error) if should_fallback_dial(&error) => voice.dial(&digits).await,
+                Err(error) => Err(error),
+            };
             this.update_in(cx, |view, window, cx| view.dialled(id, dialled, window, cx))
         })
         .detach();
@@ -869,7 +1007,15 @@ impl Calls {
                 if let Some(live) = live.filter(|live| !live.ended()) {
                     live.phase = Phase::Ended(Instant::now(), 0);
                     self.restart_clock(window, cx);
-                    self.note(tr("The call could not be placed"), cx);
+                    let text = error.to_string();
+                    let note = if text.contains("already has an active call") {
+                        tr("Another SIM already has an active call")
+                    } else if text.contains("not registered") {
+                        tr("Selected SIM is not registered")
+                    } else {
+                        tr("The call could not be placed")
+                    };
+                    self.note(note, cx);
                 }
             }
         }
@@ -894,6 +1040,7 @@ impl Calls {
         number: String,
         incoming: bool,
         modem: Option<u8>,
+        slot: Option<u8>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -912,6 +1059,7 @@ impl Calls {
             held: false,
             keypad: false,
             tones: String::new(),
+            slot,
             _clock: Task::ready(()),
         });
     }
@@ -1565,6 +1713,125 @@ impl Calls {
         )
     }
 
+    /// Dual-SIM picker shown over Recents or Contacts when dialling back,
+    /// using `modal_layer` + `modal_island` per `AGENTS.md`.
+    fn sim_picker(&self, now: Instant, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let Some((Overlay::PickSim(number), lift)) = &self.overlay else {
+            return None;
+        };
+        let appear = decelerate(lift.segment(0, motion::DIM).progress(now));
+        let palette = &self.look.palette;
+        let mut options = div().flex().flex_col().gap(px(8.)).pt(px(8.));
+        for sim in &self.sim_states {
+            let slot = sim.slot;
+            let chosen = slot == self.selected_sim;
+            let dial_number = number.clone();
+            let title = sim_badge_label(slot, &self.sim_states);
+            let sub = if sim.registered() {
+                None
+            } else {
+                Some(tr("No service"))
+            };
+            let bg = if chosen {
+                solid(self.look.accent)
+            } else {
+                control_fill(&self.look)
+            };
+            let ink = if chosen {
+                self.look.on_accent
+            } else {
+                palette.foreground
+            };
+            let btn = div()
+                .id(("pick-sim", slot as usize))
+                .w_full()
+                .min_h(px(48.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(control_radius(&self.look))
+                .bg(bg)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .when(!sim.registered() && !chosen, |d| d.opacity(0.65))
+                .child(icon(Icon::Sim, px(20.), solid(ink)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(solid(ink))
+                                .child(title),
+                        )
+                        .children(sub.map(|s| {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(solid(ink))
+                                .opacity(0.8)
+                                .child(s)
+                        })),
+                )
+                .child(icon(Icon::Phone, px(18.), solid(ink)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.dial_on_slot(dial_number.clone(), slot, window, cx);
+                }));
+            options = options.child(btn);
+        }
+        let card = modal_island(&self.look)
+            .id("sim-picker-card")
+            .w(px(340.))
+            .max_w(gpui::relative(0.92))
+            .relative()
+            .top(px(motion::IN_RISE * (1.0 - appear)))
+            .opacity(appear)
+            .px(px(20.))
+            .py(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(19.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("Choose SIM")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(palette.secondary))
+                    .truncate()
+                    .child(fill("Call {number} using", &[("number", number)])),
+            )
+            .child(options)
+            .child(
+                div().pt(px(8.)).flex().justify_end().child(self.button(
+                    "pick-sim-cancel",
+                    parts::Face::Label(tr("Cancel")),
+                    parts::Fill::Control,
+                    true,
+                    cx,
+                    |this, _, cx| this.dismiss(cx),
+                )),
+            );
+        Some(
+            modal_layer(appear * 0.4)
+                .id("sim-picker")
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
+                .child(card),
+        )
+    }
+
     /// The bars on the gesture zone: the tab bar on the tabs, and over it, or
     /// alone elsewhere, the bar of a call going on behind. Between tabs they
     /// stay; to and from other screens they drop away and rise in.
@@ -1817,5 +2084,6 @@ impl Render for Calls {
             .child(self.top_area(width, now, cx))
             .children(self.menu(now, cx))
             .children(self.confirm_sheet(now, cx))
+            .children(self.sim_picker(now, cx))
     }
 }

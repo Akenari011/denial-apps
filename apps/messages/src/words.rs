@@ -115,6 +115,10 @@ pub static CHINESE: &[(&str, &str)] = &[
     // Settings.
     ("Settings", "设置"),
     ("SIM for messages", "用于信息的 SIM 卡"),
+    (
+        "Default SIM (also switches mobile data); tap SIM beside Send in a chat to choose per message",
+        "默认卡（同时切换移动数据）；也可在对话发送按钮旁点按 SIM 单次切换",
+    ),
     ("Delivery reports", "送达报告"),
     (
         "Ask the network to confirm each message arrived",

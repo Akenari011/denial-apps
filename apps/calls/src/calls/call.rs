@@ -52,17 +52,28 @@ impl Calls {
         } else {
             live.tones.clone()
         };
+        let sim_badge = self.live_sim_badge(live).map(|label| {
+            div()
+                .pt(px(2.))
+                .child(denial_look_gpui::chip(&self.look).child(label))
+        });
         let island = self.name_island(
             contact,
             &live.number,
             self.people.name(&live.number).to_owned(),
-            vec![
-                div()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.status(live, now)),
-                self.secondary(detail),
-            ],
+            {
+                let mut lines = vec![
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.status(live, now)),
+                    self.secondary(detail),
+                ];
+                if let Some(badge) = sim_badge {
+                    lines.push(badge);
+                }
+                lines
+            },
         );
         div()
             .px(px(CONTENT_EDGE))
@@ -370,7 +381,10 @@ impl Calls {
                         div()
                             .truncate()
                             .text_size(px(12.))
-                            .child(self.status(live, now)),
+                            .child(match self.live_sim_badge(live) {
+                                Some(badge) => format!("{badge} · {}", self.status(live, now)),
+                                None => self.status(live, now),
+                            }),
                     ),
             )
             .child(

@@ -41,6 +41,14 @@ pub static CHINESE: &[(&str, &str)] = &[
     ("Speaker", "扬声器"),
     ("Message", "发信息"),
     ("Messages is not installed", "未安装“信息”"),
+    ("Choose SIM", "选择 SIM 卡"),
+    ("Call {number} using", "选择用于呼叫 {number} 的 SIM 卡"),
+    ("No service", "无服务"),
+    (
+        "Another SIM already has an active call",
+        "另一张 SIM 卡正在通话中",
+    ),
+    ("Selected SIM is not registered", "所选 SIM 卡未注册网络"),
     // The log.
     ("Outgoing", "呼出"),
     ("Incoming", "呼入"),

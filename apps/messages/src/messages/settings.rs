@@ -50,7 +50,7 @@ impl Messages {
             .child(self.row(
                 Icon::Sim,
                 tr("SIM for messages"),
-                None,
+                Some(tr("Default SIM (also switches mobile data); tap SIM beside Send in a chat to choose per message").into()),
                 self.sim_choice(live, cx),
             ));
         let mut blocked = island(&self.look);
