@@ -246,6 +246,7 @@ mod tests {
             "org.freedesktop.DBus.Error.UnknownMethod".try_into().unwrap(),
             Some("No such method 'DialOnSlot'".into()),
             zbus::message::Message::method_call("/", "Ping")
+                .unwrap()
                 .build(&())
                 .unwrap(),
         );
@@ -253,6 +254,7 @@ mod tests {
             "org.dmail.Error.NotReady".try_into().unwrap(),
             Some("SIM 2 is not registered".into()),
             zbus::message::Message::method_call("/", "Ping")
+                .unwrap()
                 .build(&())
                 .unwrap(),
         );
