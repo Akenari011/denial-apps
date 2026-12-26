@@ -452,6 +452,52 @@ impl Settings {
                         cx,
                     ))
             }
+            Dialog::HotspotPassword => {
+                let typed = self.password.read(cx).text().to_owned();
+                let ready = crate::hotspot::valid_password(&typed);
+                let has_text = !typed.is_empty();
+                self.form(island)
+                    .child(self.dialog_title("Hotspot password"))
+                    .child(self.said("8 to 63 characters", false))
+                    .child(self.dialog_field(&self.password, true, cx))
+                    .child(
+                        self.buttons([
+                            self.button(
+                                "cancel",
+                                "Cancel",
+                                Fill::Control,
+                                true,
+                                cx,
+                                |this, window, cx| this.dismiss(window, cx),
+                            ),
+                            self.button(
+                                "copy-password",
+                                "Copy",
+                                Fill::Control,
+                                has_text,
+                                cx,
+                                |this, _, cx| {
+                                    let text = this.password.read(cx).text().to_owned();
+                                    if !text.is_empty() {
+                                        cx.write_to_clipboard(
+                                            gpui::ClipboardItem::new_string(text),
+                                        );
+                                        this.note("Password copied", cx);
+                                    }
+                                },
+                            ),
+                            self.button(
+                                "answer",
+                                "Save",
+                                Fill::Accent,
+                                ready,
+                                cx,
+                                |this, window, cx| this.submit_dialog(window, cx),
+                            ),
+                        ])
+                        .pt(px(9.)),
+                    )
+            }
         }
     }
 
@@ -685,6 +731,12 @@ impl Settings {
                 if !name.is_empty() && (typed == 0 || typed >= shortest(Security::Personal)) {
                     let password = (typed > 0).then_some(password);
                     self.join_hidden(name, password, window, cx);
+                }
+            }
+            Dialog::HotspotPassword => {
+                if crate::hotspot::valid_password(&password) {
+                    self.dismiss(window, cx);
+                    self.save_hotspot_password(password, cx);
                 }
             }
         }
