@@ -620,7 +620,8 @@ impl Messages {
         let sim_states = modem
             .receive_sim_states_changed()
             .await
-            .filter_map(|change| async move { change.get().await.ok().map(Event::SimStates) });
+            .then(|change| async move { change.get().await.ok().map(Event::SimStates) })
+            .filter_map(|event| event);
         let reports = dmail
             .receive_delivery_reports_changed()
             .await
