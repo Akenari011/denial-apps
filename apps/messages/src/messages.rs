@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use ::messages::dmail::{
     BlockedRow, ConversationPartRow, ConversationRow, FoundRow, MessageRow, Messages1Proxy,
     Modem1Proxy, SendBlock, SimInfo, SimStatusRow, effective_send_slot, has_dual_sim,
-    next_send_slot, parse_sim_states, send_block_reason, send_on_slot_with_fallback,
-    send_state_for_slot,
+    message_slots_or_empty, next_send_slot, parse_sim_states, retry_send_slot, send_block_reason,
+    send_on_slot_with_fallback, send_state_for_slot,
 };
 use denial_contacts::{Contacts, Watch, dialable, same_number};
 use denial_look::mobile::{
@@ -309,6 +309,9 @@ pub struct Messages {
     /// Per-thread explicit outgoing SIM slot chosen in the composer.
     /// Never calls `SetSimSlot`.
     thread_send_slots: HashMap<String, u8>,
+    /// Original 1-based SIM slot cached per message id from `ListMessageSlots`
+    /// or send responses, so retries stay on the original SIM.
+    message_slots: HashMap<u64, u8>,
     /// Whether dmail asks for delivery reports.
     delivery_reports: bool,
     /// The numbers and sender names dmail blocks.
@@ -455,6 +458,7 @@ impl Messages {
             sim_slot: 0,
             sim_states: Vec::new(),
             thread_send_slots: HashMap::new(),
+            message_slots: HashMap::new(),
             delivery_reports: false,
             blocked: Vec::new(),
             blocked_messages: Vec::new(),
@@ -613,9 +617,10 @@ impl Messages {
             .receive_sim_slot_changed()
             .await
             .then(|change| async move { Event::Slot(change.get().await.unwrap_or_default()) });
-        let sim_states = modem.receive_sim_states_changed().await.then(|change| async move {
-            Event::SimStates(change.get().await.unwrap_or_default())
-        });
+        let sim_states = modem
+            .receive_sim_states_changed()
+            .await
+            .filter_map(|change| async move { change.get().await.ok().map(Event::SimStates) });
         let reports = dmail
             .receive_delivery_reports_changed()
             .await
@@ -999,10 +1004,13 @@ impl Messages {
         let peer = peer.to_owned();
         cx.spawn(async move |this, cx| {
             let mut rows: Vec<MessageRow> = Vec::new();
+            let mut slots: Vec<(u64, u8)> = Vec::new();
             let read = loop {
                 let before = rows.last().map_or(0, |oldest| oldest.3 + 1);
                 match dmail.list_messages(&peer, before, PAGE).await {
                     Ok(page) => {
+                        let page_slots = message_slots_or_empty(&dmail, &peer, before, PAGE).await;
+                        slots.extend(page_slots);
                         let full = page.len() == PAGE as usize;
                         let fresh: Vec<MessageRow> = page
                             .into_iter()
@@ -1026,6 +1034,7 @@ impl Messages {
                 let Some(index) = view.conversation(&peer) else {
                     return;
                 };
+                view.take_message_slots(slots);
                 view.take_attachments(index, parts, cx);
                 let open = view.open_thread() == Some(index);
                 let conversation = &mut view.conversations[index];
@@ -1068,7 +1077,15 @@ impl Messages {
         conversation.loading = true;
         cx.spawn(async move |this, cx| {
             let rows = dmail.list_messages(&peer, before, PAGE).await;
-            let _ = this.update(cx, |view, cx| view.take_older(&peer, rows, cx));
+            let slots = if rows.is_ok() {
+                message_slots_or_empty(&dmail, &peer, before, PAGE).await
+            } else {
+                Vec::new()
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.take_message_slots(slots);
+                view.take_older(&peer, rows, cx);
+            });
         })
         .detach();
     }
@@ -1139,9 +1156,15 @@ impl Messages {
                 ))
             };
             let read = read.await;
+            let slots = if read.is_ok() {
+                message_slots_or_empty(&dmail, &peer, 0, TAIL).await
+            } else {
+                Vec::new()
+            };
             let parts = attachment_rows(&dmail, &peer).await;
             let _ = this.update(cx, |view, cx| match read {
                 Ok((rows, newest)) => {
+                    view.take_message_slots(slots);
                     view.merge(rows);
                     view.take_newest(&peer, newest);
                     if let Some(index) = view.conversation(&peer) {
@@ -1236,8 +1259,17 @@ impl Messages {
         }
     }
 
+    fn take_message_slots(&mut self, slots: Vec<(u64, u8)>) {
+        for (id, slot) in slots {
+            if slot == 1 || slot == 2 {
+                self.message_slots.insert(id, slot);
+            }
+        }
+    }
+
     /// Removes a message dmail deleted, from its thread or the blocked folder.
     fn forget(&mut self, id: u64) {
+        self.message_slots.remove(&id);
         self.blocked_messages.retain(|row| row.0 != id);
         denial_look_gpui::keep_count(&self.blocked_list, self.blocked_messages.len());
         let open = self.open_thread();
@@ -1565,7 +1597,10 @@ impl Messages {
             let sent = send_on_slot_with_fallback(&dmail, &peer, &text, slot).await;
             let _ = this.update(cx, |view, cx| match sent {
                 // MessageChanged settles its state.
-                Ok(_) => view.refresh(&peer, cx),
+                Ok(id) => {
+                    view.message_slots.insert(id, slot);
+                    view.refresh(&peer, cx);
+                }
                 Err(error) => view.unsent(&peer, text, error, cx),
             });
         })
@@ -1590,7 +1625,15 @@ impl Messages {
         let Screen::Thread(peer) = self.screen.clone() else {
             return;
         };
-        if let Some((_, reason)) = self.cannot_send_to(&peer) {
+        let slot = retry_send_slot(
+            self.message_slots.get(&id).copied(),
+            &self.sim_states,
+            self.sim_slot,
+            self.thread_send_slots.get(&peer).copied(),
+        );
+        if !self.is_sample(&peer)
+            && let Some((_, reason)) = self.cannot_send_for_slot(slot)
+        {
             return self.note(reason, cx);
         }
         let Some(text) = self.message_text(id) else {
@@ -1603,13 +1646,15 @@ impl Messages {
         let Some(dmail) = self.dmail() else {
             return;
         };
-        let slot = self.send_slot_for(&peer);
         cx.spawn(async move |this, cx| {
-            let sent = match send_on_slot_with_fallback(&dmail, &peer, &text, slot).await {
-                Ok(_) => dmail.delete(id).await,
-                Err(error) => Err(error),
+            let (new_id, sent) = match send_on_slot_with_fallback(&dmail, &peer, &text, slot).await {
+                Ok(new_id) => (Some(new_id), dmail.delete(id).await),
+                Err(error) => (None, Err(error)),
             };
             let _ = this.update(cx, |view, cx| {
+                if let Some(new_id) = new_id {
+                    view.message_slots.insert(new_id, slot);
+                }
                 match sent {
                     Ok(()) => view.forget(id),
                     Err(error) => {
@@ -1661,10 +1706,15 @@ impl Messages {
         self.drafts.set(&peer, "");
         self.pins.set(&peer, false);
         self.marked.set(&peer, false);
+        self.thread_send_slots.remove(&peer);
         let Some(index) = self.conversation(&peer) else {
             return;
         };
-        if self.conversations.remove(index).local {
+        let removed = self.conversations.remove(index);
+        for message in &removed.messages {
+            self.message_slots.remove(&message.id);
+        }
+        if removed.local {
             return;
         }
         // ConversationDeleted rereads the lists.

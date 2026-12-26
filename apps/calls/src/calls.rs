@@ -713,7 +713,7 @@ impl Calls {
                     view.take_calls(Some(&voice), rows, window, cx)
                 }
                 Err(_) => {
-                    view.take_modem_info(0, Vec::new(), Vec::new());
+                    view.call_slots.clear();
                     view.take_calls(None, Vec::new(), window, cx)
                 }
             })?;
@@ -1012,6 +1012,12 @@ impl Calls {
                         tr("Another SIM already has an active call")
                     } else if text.contains("not registered") {
                         tr("Selected SIM is not registered")
+                    } else if text.contains("is locked") {
+                        tr("Selected SIM is locked")
+                    } else if text.contains("is not present") {
+                        tr("Selected SIM is not present")
+                    } else if text.contains("radio is off") {
+                        tr("The radio is off")
                     } else {
                         tr("The call could not be placed")
                     };

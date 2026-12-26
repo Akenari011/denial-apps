@@ -49,6 +49,9 @@ pub static CHINESE: &[(&str, &str)] = &[
         "另一张 SIM 卡正在通话中",
     ),
     ("Selected SIM is not registered", "所选 SIM 卡未注册网络"),
+    ("Selected SIM is locked", "所选 SIM 卡已锁定"),
+    ("Selected SIM is not present", "所选 SIM 卡不在位"),
+    ("The radio is off", "蜂窝网络已关闭"),
     // The log.
     ("Outgoing", "呼出"),
     ("Incoming", "呼入"),

@@ -43,6 +43,14 @@ pub trait Messages1 {
     /// first.
     fn list_messages(&self, peer: &str, before: i64, limit: u32) -> zbus::Result<Vec<MessageRow>>;
 
+    /// `(id, slot)` pairs matching `ListMessages` filtering and paging.
+    fn list_message_slots(
+        &self,
+        peer: &str,
+        before: i64,
+        limit: u32,
+    ) -> zbus::Result<Vec<(u64, u8)>>;
+
     /// Stores the message as sending and returns its id; MessageChanged
     /// follows.
     fn send(&self, peer: &str, text: &str) -> zbus::Result<u64>;
@@ -254,6 +262,36 @@ pub fn should_fallback_send(error: &zbus::Error) -> bool {
         || text.contains("UnknownInterface")
 }
 
+/// Reads `(id, slot)` pairs for a page of messages, returning an empty list
+/// when talking to an older `dmail` that lacks `ListMessageSlots`.
+pub async fn message_slots_or_empty(
+    dmail: &Messages1Proxy<'_>,
+    peer: &str,
+    before: i64,
+    limit: u32,
+) -> Vec<(u64, u8)> {
+    dmail
+        .list_message_slots(peer, before, limit)
+        .await
+        .unwrap_or_default()
+}
+
+/// Resolves the target SIM slot for retrying a failed message: prefers the
+/// original slot recorded for that message (even if that SIM is currently
+/// absent or unregistered so we never silently misroute to the other SIM),
+/// falling back to the conversation/default slot only when no slot was recorded.
+pub fn retry_send_slot(
+    recorded_slot: Option<u8>,
+    sims: &[SimInfo],
+    default_slot: u8,
+    thread_slot: Option<u8>,
+) -> u8 {
+    match recorded_slot {
+        Some(slot) if slot == 1 || slot == 2 => slot,
+        _ => effective_send_slot(sims, default_slot, thread_slot),
+    }
+}
+
 pub async fn send_on_slot_with_fallback(
     dmail: &Messages1Proxy<'_>,
     peer: &str,
@@ -330,5 +368,21 @@ mod tests {
         );
         assert!(should_fallback_send(&missing));
         assert!(!should_fallback_send(&not_ready));
+    }
+
+    #[test]
+    fn retry_keeps_original_message_slot_over_thread_and_default() {
+        let both = parse_sim_states(&[row(1, "registered", "CMCC"), row(2, "registered", "CU")]);
+        // After restart (thread_slot = None, default = SIM 1), retrying a SIM 2 message stays on SIM 2.
+        assert_eq!(retry_send_slot(Some(2), &both, 1, None), 2);
+        // Even if the composer was switched to SIM 1, retrying a SIM 2 message stays on SIM 2.
+        assert_eq!(retry_send_slot(Some(2), &both, 1, Some(1)), 2);
+        // Even if SIM 2 is currently absent, keep SIM 2 so caller blocks instead of misrouting to SIM 1.
+        let only_one = parse_sim_states(&[row(1, "registered", "CMCC")]);
+        assert_eq!(retry_send_slot(Some(2), &only_one, 1, Some(1)), 2);
+        // Without a recorded slot (legacy dmail), fall back to thread/default slot.
+        assert_eq!(retry_send_slot(None, &both, 1, Some(2)), 2);
+        assert_eq!(retry_send_slot(None, &both, 1, None), 1);
+        assert_eq!(retry_send_slot(Some(0), &both, 2, None), 2);
     }
 }
